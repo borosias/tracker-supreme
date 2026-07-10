@@ -89,6 +89,8 @@ const WORK_STATE_DEFAULT = 'active';
 const DEFAULT_TARGET_ROLE = 'Senior Frontend Developer';
 const DEFAULT_APIFY_ACTOR_ID = 'scrapers-hub~linkedin-profile-details-scraper-email-no-cookies-required';
 const DIAGNOSTIC_MAX_ROWS = 500;
+const SCHEMA_VERSION = '2026-07-09-v1-optimistic-save';
+const HEADER_CACHE = {};
 
 function doGet() {
   ensureSchema_();
@@ -97,6 +99,7 @@ function doGet() {
     service: 'Recruiting Pipeline Apps Script API',
     actions: [
       'listProcesses',
+      'saveProcess',
       'upsertProcess',
       'appendEvent',
       'importSource',
@@ -126,6 +129,8 @@ function doPost(e) {
           sources: readObjects_(SHEETS.sources.name),
           settings: readObjects_(SHEETS.settings.name),
         });
+      case 'saveProcess':
+        return json_(saveProcess_(payload));
       case 'upsertProcess':
         return json_({ ok: true, process: upsertProcess_(payload.process || {}) });
       case 'appendEvent':
@@ -172,6 +177,9 @@ function getSpreadsheet_() {
 }
 
 function ensureSchema_() {
+  const properties = getScriptPropertiesSafe_();
+  if (properties && properties.getProperty && properties.getProperty('SCHEMA_VERSION') === SCHEMA_VERSION) return;
+
   const ss = getSpreadsheet_();
   Object.keys(SHEETS).forEach(function (key) {
     const def = SHEETS[key];
@@ -187,8 +195,21 @@ function ensureSchema_() {
     if (merged.length !== current.length) {
       sheet.getRange(1, 1, 1, merged.length).setValues([merged]);
     }
+    HEADER_CACHE[def.name] = merged;
     sheet.setFrozenRows(1);
   });
+
+  if (properties && properties.setProperty) {
+    properties.setProperty('SCHEMA_VERSION', SCHEMA_VERSION);
+  }
+}
+
+function getScriptPropertiesSafe_() {
+  try {
+    return PropertiesService.getScriptProperties();
+  } catch (error) {
+    return null;
+  }
 }
 
 function mergeHeaders_(existing, required) {
@@ -204,7 +225,7 @@ function mergeHeaders_(existing, required) {
 function readObjects_(sheetName) {
   const sheet = getSpreadsheet_().getSheetByName(sheetName);
   if (!sheet || sheet.getLastRow() < 2) return [];
-  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const headers = getHeaders_(sheetName, sheet);
   const values = sheet.getRange(2, 1, sheet.getLastRow() - 1, sheet.getLastColumn()).getValues();
   return values
     .map(function (row) {
@@ -308,25 +329,46 @@ function clearDiagnostics_() {
 
 function writeObject_(sheetName, object, keyField) {
   const sheet = getSpreadsheet_().getSheetByName(sheetName);
-  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  const headers = getHeaders_(sheetName, sheet);
   const key = object[keyField];
   const row = headers.map(function (header) {
     return object[header] === undefined || object[header] === null ? '' : object[header];
   });
 
   if (key) {
-    const rows = readObjects_(sheetName);
-    const index = rows.findIndex(function (item) {
-      return item[keyField] === key;
-    });
-    if (index >= 0) {
-      sheet.getRange(index + 2, 1, 1, row.length).setValues([row]);
+    const rowNumber = findRowNumberByKey_(sheet, headers, keyField, key);
+    if (rowNumber) {
+      sheet.getRange(rowNumber, 1, 1, row.length).setValues([row]);
       return object;
     }
   }
 
   sheet.appendRow(row);
   return object;
+}
+
+function getHeaders_(sheetName, sheet) {
+  if (HEADER_CACHE[sheetName]) return HEADER_CACHE[sheetName];
+  const headers = sheet.getRange(1, 1, 1, sheet.getLastColumn()).getValues()[0];
+  HEADER_CACHE[sheetName] = headers;
+  return headers;
+}
+
+function findRowNumberByKey_(sheet, headers, keyField, key) {
+  const keyColumnIndex = headers.indexOf(keyField);
+  if (keyColumnIndex < 0 || !key || sheet.getLastRow() < 2) return null;
+
+  const keyRange = sheet.getRange(2, keyColumnIndex + 1, sheet.getLastRow() - 1, 1);
+  if (keyRange.createTextFinder) {
+    const match = keyRange.createTextFinder(String(key)).matchEntireCell(true).findNext();
+    if (match && match.getRow) return match.getRow();
+  }
+
+  const values = keyRange.getValues();
+  for (let index = 0; index < values.length; index += 1) {
+    if (String(values[index][0]) === String(key)) return index + 2;
+  }
+  return null;
 }
 
 function upsertProcess_(process) {
@@ -368,6 +410,42 @@ function upsertProcess_(process) {
   return saved;
 }
 
+function saveProcess_(payload) {
+  const startedAt = Date.now();
+  const inputProcess = payload.process || {};
+  const inputEvent = payload.event || null;
+  let processForSave = inputProcess;
+
+  if (inputEvent) {
+    processForSave = Object.assign({}, inputProcess, {
+      lastEventAt: inputEvent.occurredAt || inputProcess.lastEventAt || new Date().toISOString(),
+    });
+  }
+
+  const process = upsertProcess_(processForSave);
+  let event = null;
+  if (inputEvent) {
+    event = appendEvent_(
+      process.id,
+      Object.assign({}, inputEvent, {
+        processId: process.id,
+        hiringStage: inputEvent.hiringStage || process.hiringStage,
+        workState: inputEvent.workState || process.workState,
+      }),
+      { skipProcessTouch: true },
+    );
+  }
+
+  return {
+    ok: true,
+    process: process,
+    event: event,
+    timings: {
+      totalMs: Math.max(0, Date.now() - startedAt),
+    },
+  };
+}
+
 function upsertContactForProcess_(process) {
   if (!process.recruiterName && !process.recruiterEmail && !process.recruiterLinkedinUrl) return;
   writeObject_(SHEETS.contacts.name, {
@@ -397,7 +475,8 @@ function upsertSourceForProcess_(process) {
   }, 'id');
 }
 
-function appendEvent_(processId, event) {
+function appendEvent_(processId, event, options) {
+  const opts = options || {};
   const now = new Date().toISOString();
   const normalized = {
     id: event.id || makeId_('evt'),
@@ -416,7 +495,7 @@ function appendEvent_(processId, event) {
   };
   if (!normalized.processId) throw new Error('appendEvent requires processId');
   writeObject_(SHEETS.events.name, normalized, 'id');
-  touchProcessLastEvent_(normalized.processId, normalized.occurredAt);
+  if (!opts.skipProcessTouch) touchProcessLastEvent_(normalized.processId, normalized.occurredAt);
   return normalized;
 }
 

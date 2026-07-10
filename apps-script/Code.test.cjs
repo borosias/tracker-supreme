@@ -446,8 +446,13 @@ test('schema evolution preserves existing and custom columns while appending mis
 
 function createMemorySheet(headers) {
   const rows = [];
+  const stats = {
+    appendRows: 0,
+    rowSetValues: 0,
+  };
   return {
     _rows: rows,
+    _stats: stats,
     getLastColumn: () => headers.length,
     getLastRow: () => rows.length + 1,
     getRange(row, column, numRows, numColumns) {
@@ -466,14 +471,112 @@ function createMemorySheet(headers) {
           values.forEach((value, index) => {
             rows[row - 2 + index] = value;
           });
+          stats.rowSetValues += values.length;
         },
       };
     },
     appendRow(row) {
+      stats.appendRows += 1;
       rows.push(row);
     },
   };
 }
+
+test('saveProcess stores a process and event in one action without touching the process twice', () => {
+  const sheets = {
+    Processes: createMemorySheet([
+      'id',
+      'title',
+      'role',
+      'nextActionDate',
+      'lastEventAt',
+      'createdAt',
+      'updatedAt',
+    ]),
+    Events: createMemorySheet(['id', 'processId', 'type', 'occurredAt', 'title', 'note']),
+  };
+  const spreadsheet = {
+    getSheetByName(name) {
+      return sheets[name];
+    },
+  };
+  const SpreadsheetApp = {
+    getActiveSpreadsheet: () => spreadsheet,
+  };
+  const PropertiesService = {
+    getScriptProperties: () => ({ getProperty: () => '' }),
+  };
+  const { saveProcess_ } = loadAppsScript({ SpreadsheetApp, PropertiesService });
+
+  const result = saveProcess_({
+    process: {
+      id: 'proc_1',
+      title: 'Frontend role',
+      role: '******',
+      nextActionDate: '2026-06-24',
+    },
+    event: {
+      id: 'evt_1',
+      type: 'created',
+      occurredAt: '2026-06-23T10:00:00.000Z',
+      note: 'Created from optimistic save',
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.process.id, 'proc_1');
+  assert.equal(result.process.role, 'Senior Frontend Developer');
+  assert.equal(result.process.lastEventAt, '2026-06-23T10:00:00.000Z');
+  assert.equal(result.event.id, 'evt_1');
+  assert.equal(sheets.Processes._rows.length, 1);
+  assert.equal(sheets.Events._rows.length, 1);
+  assert.equal(sheets.Processes._stats.rowSetValues, 0);
+});
+
+test('saveProcess updates a repeated event id instead of appending a duplicate', () => {
+  const sheets = {
+    Processes: createMemorySheet([
+      'id',
+      'title',
+      'role',
+      'nextActionDate',
+      'lastEventAt',
+      'createdAt',
+      'updatedAt',
+    ]),
+    Events: createMemorySheet(['id', 'processId', 'type', 'occurredAt', 'title', 'note']),
+  };
+  const spreadsheet = {
+    getSheetByName(name) {
+      return sheets[name];
+    },
+  };
+  const SpreadsheetApp = {
+    getActiveSpreadsheet: () => spreadsheet,
+  };
+  const PropertiesService = {
+    getScriptProperties: () => ({ getProperty: () => '' }),
+  };
+  const { saveProcess_ } = loadAppsScript({ SpreadsheetApp, PropertiesService });
+
+  saveProcess_({
+    process: { id: 'proc_1', title: 'Frontend role', nextActionDate: '2026-06-24' },
+    event: { id: 'evt_1', type: 'created', occurredAt: '2026-06-23T10:00:00.000Z', note: 'First note' },
+  });
+  const result = saveProcess_({
+    process: { id: 'proc_1', title: 'Frontend role updated', nextActionDate: '2026-06-25' },
+    event: { id: 'evt_1', type: 'created', occurredAt: '2026-06-23T11:00:00.000Z', note: 'Updated note' },
+  });
+
+  const eventHeaders = ['id', 'processId', 'type', 'occurredAt', 'title', 'note'];
+  const noteIndex = eventHeaders.indexOf('note');
+
+  assert.equal(result.process.title, 'Frontend role updated');
+  assert.equal(sheets.Processes._rows.length, 1);
+  assert.equal(sheets.Events._rows.length, 1);
+  assert.equal(sheets.Events._rows[0][noteIndex], 'Updated note');
+  assert.equal(sheets.Events._stats.rowSetValues, 1);
+});
 
 test('creates a timed Calendar event for follow-up when nextActionTime is set', () => {
   const sheets = {
