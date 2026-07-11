@@ -10,3 +10,5 @@ export const cleanScraperText = (value) => {
 };
 
 export const normalizeTargetRole = (value) => cleanScraperText(value) || DEFAULT_TARGET_ROLE;
+
+export const resolveUpdatedAt = (value, fallback) => value || fallback;

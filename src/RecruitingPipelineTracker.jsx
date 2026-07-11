@@ -49,7 +49,13 @@ import {
     partitionTodayItems,
     validateStateAction,
 } from './processBlockers.js';
-import { DEFAULT_TARGET_ROLE, cleanScraperText, normalizeTargetRole } from './processDefaults.js';
+import { DEFAULT_TARGET_ROLE, cleanScraperText, normalizeTargetRole, resolveUpdatedAt } from './processDefaults.js';
+import {
+    FUNNEL_GROUPS,
+    FUNNEL_PAGE_SIZE,
+    buildFunnelStageIndex,
+    getNextVisibleCount,
+} from './funnelModel.js';
 import {
     PENDING_WRITES_KEY,
     applyPendingWritesToSnapshot,
@@ -227,8 +233,6 @@ const fmtDateTime = (iso) => {
 
 const genId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
-const compareDateAsc = (a, b) => (normalizeDateOnly(a) || '9999-12-31').localeCompare(normalizeDateOnly(b) || '9999-12-31');
-
 const storageGet = async (key) => {
     try {
         if (window.storage) {
@@ -313,7 +317,7 @@ const cleanProcess = (process) => ({
     location: textValue(process.location),
     calendarEventId: textValue(process.calendarEventId),
     createdAt: process.createdAt || new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: resolveUpdatedAt(process.updatedAt, new Date().toISOString()),
     lastEventAt: process.lastEventAt || '',
 });
 
@@ -341,16 +345,6 @@ const createEvent = (process, type, note = '', patch = {}) => ({
     sourceUrl: patch.sourceUrl || process.sourceUrl || '',
     calendarEventId: patch.calendarEventId || process.calendarEventId || '',
 });
-
-const sortByDateAsc = (a, b) => compareDateAsc(a.nextActionDate, b.nextActionDate);
-
-const sortStageItems = (items) =>
-    [...items].sort((a, b) => {
-        const stateOrder = Number(b.workState === 'action_required') - Number(a.workState === 'action_required');
-        return stateOrder || sortByDateAsc(a, b);
-    });
-
-const getSortedStageItems = (processes, stageKey) => sortStageItems(processes.filter((process) => process.hiringStage === stageKey));
 
 const getFilteredStageItems = (items, filter) => (filter && filter !== 'all' ? items.filter((process) => process.workState === filter) : items);
 
@@ -1374,25 +1368,83 @@ function StatsBarRow({label, count, max, color, meta, tone = 'default'}) {
 }
 
 function FunnelView({processes, eventsByProcess, onOpen, onAdd, getSyncStatus}) {
+    const [activeGroup, setActiveGroup] = useState('working');
     const [hoveredStageId, setHoveredStageId] = useState(null);
     const [pinnedStageId, setPinnedStageId] = useState(null);
     const [mobileExpandedStageId, setMobileExpandedStageId] = useState(null);
     const [stageFilters, setStageFilters] = useState({});
+    const [stageVisibleLimits, setStageVisibleLimits] = useState({});
+    const hoverOpenTimerRef = useRef(null);
+    const hoverCloseTimerRef = useRef(null);
+    const funnelIndex = useMemo(
+        () => buildFunnelStageIndex(processes, HIRING_STAGE_ORDER),
+        [processes],
+    );
+
+    const clearHoverTimers = useCallback(() => {
+        window.clearTimeout(hoverOpenTimerRef.current);
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverOpenTimerRef.current = null;
+        hoverCloseTimerRef.current = null;
+    }, []);
+
+    const resetStageVisibleLimit = useCallback((stageKey) => {
+        setStageVisibleLimits((current) => ({...current, [stageKey]: FUNNEL_PAGE_SIZE}));
+    }, []);
+
+    const cancelHoverClose = useCallback(() => {
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverCloseTimerRef.current = null;
+    }, []);
+
+    const startHoverOpen = useCallback((stageKey) => {
+        if (isCoarsePointer()) return;
+        clearHoverTimers();
+        hoverOpenTimerRef.current = window.setTimeout(() => {
+            resetStageVisibleLimit(stageKey);
+            setHoveredStageId(stageKey);
+            hoverOpenTimerRef.current = null;
+        }, 150);
+    }, [clearHoverTimers, resetStageVisibleLimit]);
+
+    const scheduleHoverClose = useCallback((stageKey) => {
+        if (isCoarsePointer()) return;
+        window.clearTimeout(hoverOpenTimerRef.current);
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverOpenTimerRef.current = null;
+        hoverCloseTimerRef.current = window.setTimeout(() => {
+            resetStageVisibleLimit(stageKey);
+            setHoveredStageId((current) => (current === stageKey ? null : current));
+            hoverCloseTimerRef.current = null;
+        }, 200);
+    }, [resetStageVisibleLimit]);
+
+    const focusStage = useCallback((stageKey) => {
+        if (isCoarsePointer()) return;
+        clearHoverTimers();
+        resetStageVisibleLimit(stageKey);
+        setHoveredStageId(stageKey);
+    }, [clearHoverTimers, resetStageVisibleLimit]);
 
     useEffect(() => {
         const closeOpenStage = (event) => {
             const target = event.target;
             const element = target?.closest ? target : target?.parentElement;
             if (!element?.closest?.('[data-stage-folder="true"]')) {
+                clearHoverTimers();
                 setHoveredStageId(null);
                 setPinnedStageId(null);
                 setMobileExpandedStageId(null);
+                setStageVisibleLimits({});
             }
         };
 
         document.addEventListener('pointerdown', closeOpenStage);
-        return () => document.removeEventListener('pointerdown', closeOpenStage);
-    }, []);
+        return () => {
+            document.removeEventListener('pointerdown', closeOpenStage);
+            clearHoverTimers();
+        };
+    }, [clearHoverTimers]);
 
     if (processes.length === 0) {
         return (
@@ -1407,46 +1459,99 @@ function FunnelView({processes, eventsByProcess, onOpen, onAdd, getSyncStatus}) 
     }
 
     const openStageId = mobileExpandedStageId || pinnedStageId || hoveredStageId;
+    const activeGroupDefinition = FUNNEL_GROUPS.find((group) => group.key === activeGroup) || FUNNEL_GROUPS[0];
+
+    const selectGroup = (groupKey) => {
+        clearHoverTimers();
+        setActiveGroup(groupKey);
+        setHoveredStageId(null);
+        setPinnedStageId(null);
+        setMobileExpandedStageId(null);
+        setStageFilters({});
+        setStageVisibleLimits({});
+    };
 
     return (
-        <div className="funnel-grid grid gap-4 pt-4 xl:grid-cols-2">
-            {HIRING_STAGE_ORDER.map((stageKey) => {
-                const stage = HIRING_STAGES[stageKey];
-                const items = getSortedStageItems(processes, stageKey);
-                const filter = stageFilters[stageKey] || 'all';
-                const isPinned = pinnedStageId === stageKey;
-                const isOpen = openStageId === stageKey;
-                return (
-                    <StageFolder
-                        key={stageKey}
-                        stageKey={stageKey}
-                        stage={stage}
-                        items={items}
-                        filter={filter}
-                        isOpen={isOpen}
-                        isPinned={isPinned}
-                        eventsByProcess={eventsByProcess}
-                        onOpen={onOpen}
-                        getSyncStatus={getSyncStatus}
-                        onHover={setHoveredStageId}
-                        onToggle={() => {
-                            if (isCoarsePointer()) {
-                                setPinnedStageId(null);
-                                setMobileExpandedStageId((current) => (current === stageKey ? null : stageKey));
-                                return;
+        <div className="funnel-view pt-4">
+            <div className="funnel-group-toolbar" aria-label="Режим воронки">
+                {FUNNEL_GROUPS.map((group) => {
+                    const active = activeGroup === group.key;
+                    return (
+                        <button
+                            key={group.key}
+                            type="button"
+                            className={`funnel-group-button font-mono text-xs ${active ? 'is-active' : ''}`}
+                            onClick={() => selectGroup(group.key)}
+                            aria-pressed={active}
+                        >
+                            <span>{group.label}</span>
+                            <strong>{funnelIndex.totals[group.key]}</strong>
+                        </button>
+                    );
+                })}
+            </div>
+
+            <div className="funnel-grid grid gap-4 xl:grid-cols-2">
+                {HIRING_STAGE_ORDER.map((stageKey) => {
+                    const stage = HIRING_STAGES[stageKey];
+                    const stageBucket = funnelIndex.stages[stageKey];
+                    const items = stageBucket[activeGroup];
+                    const filter = stageFilters[stageKey] || 'all';
+                    const isPinned = pinnedStageId === stageKey;
+                    const isOpen = openStageId === stageKey;
+                    return (
+                        <StageFolder
+                            key={`${stageKey}:${activeGroup}`}
+                            stageKey={stageKey}
+                            stage={stage}
+                            groupKey={activeGroup}
+                            groupDefinition={activeGroupDefinition}
+                            counts={stageBucket.counts}
+                            items={items}
+                            filter={filter}
+                            visibleLimit={stageVisibleLimits[stageKey] || FUNNEL_PAGE_SIZE}
+                            isOpen={isOpen}
+                            isPinned={isPinned}
+                            eventsByProcess={eventsByProcess}
+                            onOpen={onOpen}
+                            getSyncStatus={getSyncStatus}
+                            onHoverStart={startHoverOpen}
+                            onHoverCancel={cancelHoverClose}
+                            onHoverEnd={scheduleHoverClose}
+                            onFocusStage={focusStage}
+                            onToggle={() => {
+                                clearHoverTimers();
+                                resetStageVisibleLimit(stageKey);
+                                setHoveredStageId(null);
+                                if (isCoarsePointer()) {
+                                    setPinnedStageId(null);
+                                    setMobileExpandedStageId((current) => (current === stageKey ? null : stageKey));
+                                    return;
+                                }
+                                setMobileExpandedStageId(null);
+                                setPinnedStageId((current) => (current === stageKey ? null : stageKey));
+                            }}
+                            onFilterChange={(nextFilter) => {
+                                resetStageVisibleLimit(stageKey);
+                                setStageFilters((current) => ({
+                                    ...current,
+                                    [stageKey]: nextFilter,
+                                }));
+                            }}
+                            onShowMore={(total) =>
+                                setStageVisibleLimits((current) => ({
+                                    ...current,
+                                    [stageKey]: getNextVisibleCount(
+                                        current[stageKey] || FUNNEL_PAGE_SIZE,
+                                        total,
+                                        FUNNEL_PAGE_SIZE,
+                                    ),
+                                }))
                             }
-                            setMobileExpandedStageId(null);
-                            setPinnedStageId((current) => (current === stageKey ? null : stageKey));
-                        }}
-                        onFilterChange={(nextFilter) =>
-                            setStageFilters((current) => ({
-                                ...current,
-                                [stageKey]: nextFilter,
-                            }))
-                        }
-                    />
-                );
-            })}
+                        />
+                    );
+                })}
+            </div>
         </div>
     );
 }
@@ -1454,22 +1559,32 @@ function FunnelView({processes, eventsByProcess, onOpen, onAdd, getSyncStatus}) 
 function StageFolder({
                          stageKey,
                          stage,
+                         groupKey,
+                         groupDefinition,
+                         counts,
                          items,
                          filter,
+                         visibleLimit,
                          isOpen,
                          isPinned,
                          eventsByProcess,
                          onOpen,
                          getSyncStatus,
-                         onHover,
+                         onHoverStart,
+                         onHoverCancel,
+                         onHoverEnd,
+                         onFocusStage,
                          onToggle,
                          onFilterChange,
+                         onShowMore,
                      }) {
     const filterOptions = getStageFilterOptions(items);
     const selectedFilter = filterOptions.some((option) => option.key === filter) ? filter : 'all';
     const filteredItems = getFilteredStageItems(items, selectedFilter);
     const previewItems = getVisiblePreviewItems(items);
     const hiddenCount = Math.max(items.length - previewItems.length, 0);
+    const visibleExpandedItems = filteredItems.slice(0, visibleLimit);
+    const remainingCount = Math.max(filteredItems.length - visibleExpandedItems.length, 0);
 
     return (
         <section
@@ -1477,12 +1592,11 @@ function StageFolder({
             data-stage-key={stageKey}
             className={`stage-folder min-w-0 ${isOpen ? 'is-open' : ''} ${isPinned ? 'is-pinned' : ''}`}
             style={{'--stage-color': stage.color}}
-            onMouseEnter={() => onHover(stageKey)}
-            onMouseLeave={() => onHover((current) => (current === stageKey ? null : current))}
-            onFocus={() => onHover(stageKey)}
+            onMouseEnter={onHoverCancel}
+            onMouseLeave={() => onHoverEnd(stageKey)}
             onBlur={(event) => {
                 if (!event.currentTarget.contains(event.relatedTarget)) {
-                    onHover((current) => (current === stageKey ? null : current));
+                    onHoverEnd(stageKey);
                 }
             }}
         >
@@ -1490,20 +1604,26 @@ function StageFolder({
                 type="button"
                 className="stage-folder-head"
                 onClick={onToggle}
+                onMouseEnter={() => onHoverStart(stageKey)}
+                onFocus={() => onFocusStage(stageKey)}
                 aria-expanded={isOpen}
+                aria-controls={`stage-folder-${stageKey}-${groupKey}`}
             >
                 <span className="stage-folder-title font-display text-sm font-semibold">{stage.label}</span>
                 <span className="stage-folder-meta font-mono text-xs">
-          <span>{items.length}</span>
+          <span className="stage-folder-selected-count">{items.length}</span>
+                    {groupKey !== 'blocked' && counts.blocked > 0 && <span>{counts.blocked} блок.</span>}
+                    {groupKey !== 'closed' && counts.closed > 0 && <span>{counts.closed} заверш.</span>}
           <span className="stage-folder-indicator">{isOpen ? 'открыто' : 'папка'}</span>
         </span>
             </button>
 
             {items.length === 0 ? (
-                <InlineEmpty text="Нет процессов на этом этапе."/>
+                <InlineEmpty text={groupDefinition.empty}/>
             ) : (
                 <>
-                    <div className="stage-folder-preview" aria-hidden={isOpen ? 'true' : undefined}>
+                    {!isOpen && (
+                    <div className="stage-folder-preview">
                         <div className="stage-folder-card-stack">
                             {previewItems.map((process, index) => (
                                 <div key={process.id} className="stage-folder-preview-item"
@@ -1519,14 +1639,16 @@ function StageFolder({
                         </div>
                         {hiddenCount > 0 && (
                             <button type="button" className="stage-folder-more font-mono text-xs" onClick={onToggle}
-                                    tabIndex={isOpen ? -1 : 0}>
+                                    onMouseEnter={() => onHoverStart(stageKey)}>
                                 +{hiddenCount} ещё
                             </button>
                         )}
                     </div>
+                    )}
 
                     {isOpen && (
-                        <div className="stage-folder-expanded">
+                        <div className="stage-folder-expanded" id={`stage-folder-${stageKey}-${groupKey}`}
+                             role="region" aria-label={`${stage.label}: ${groupDefinition.label}`}>
                             <div className="stage-filter-chips">
                                 {filterOptions.map((option) => {
                                     const active = selectedFilter === option.key;
@@ -1549,7 +1671,7 @@ function StageFolder({
                                 <InlineEmpty text="Нет процессов с этим состоянием."/>
                             ) : (
                                 <div className="stage-folder-list scroll-thin" style={{overscrollBehavior: 'contain'}}>
-                                    {filteredItems.map((process) => (
+                                    {visibleExpandedItems.map((process) => (
                                         <ProcessCard
                                             key={process.id}
                                             process={process}
@@ -1558,6 +1680,16 @@ function StageFolder({
                                             syncStatus={getSyncStatus(process.id)}
                                         />
                                     ))}
+                                    {remainingCount > 0 && (
+                                        <button
+                                            type="button"
+                                            className="stage-folder-show-more font-mono text-xs"
+                                            onClick={() => onShowMore(filteredItems.length)}
+                                            aria-label={`Показать ещё процессы, осталось ${remainingCount}`}
+                                        >
+                                            Показать ещё <span>{remainingCount}</span>
+                                        </button>
+                                    )}
                                 </div>
                             )}
                         </div>
