@@ -1,4 +1,4 @@
-import {useCallback, useEffect, useMemo, useState} from 'react';
+import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import {
     AlertTriangle,
     Activity,
@@ -49,7 +49,26 @@ import {
     partitionTodayItems,
     validateStateAction,
 } from './processBlockers.js';
-import { DEFAULT_TARGET_ROLE, cleanScraperText, normalizeTargetRole } from './processDefaults.js';
+import { DEFAULT_TARGET_ROLE, cleanScraperText, normalizeTargetRole, resolveUpdatedAt } from './processDefaults.js';
+import {
+    FUNNEL_GROUPS,
+    FUNNEL_PAGE_SIZE,
+    buildFunnelStageIndex,
+    getNextVisibleCount,
+} from './funnelModel.js';
+import {
+    PENDING_WRITES_KEY,
+    applyPendingWritesToSnapshot,
+    createSaveProcessMutation,
+    getFirstFlushableWrite,
+    getProcessSyncStatus,
+    hasNewerPendingProcessWrite,
+    markPendingWriteFailed,
+    removePendingWrite,
+    retryPendingWrite,
+    upsertEventInList,
+    upsertProcessInList,
+} from './optimisticSave.js';
 import './tracker.css';
 
 const HIRING_STAGES = {
@@ -214,8 +233,6 @@ const fmtDateTime = (iso) => {
 
 const genId = () => Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 
-const compareDateAsc = (a, b) => (normalizeDateOnly(a) || '9999-12-31').localeCompare(normalizeDateOnly(b) || '9999-12-31');
-
 const storageGet = async (key) => {
     try {
         if (window.storage) {
@@ -300,7 +317,7 @@ const cleanProcess = (process) => ({
     location: textValue(process.location),
     calendarEventId: textValue(process.calendarEventId),
     createdAt: process.createdAt || new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
+    updatedAt: resolveUpdatedAt(process.updatedAt, new Date().toISOString()),
     lastEventAt: process.lastEventAt || '',
 });
 
@@ -328,16 +345,6 @@ const createEvent = (process, type, note = '', patch = {}) => ({
     sourceUrl: patch.sourceUrl || process.sourceUrl || '',
     calendarEventId: patch.calendarEventId || process.calendarEventId || '',
 });
-
-const sortByDateAsc = (a, b) => compareDateAsc(a.nextActionDate, b.nextActionDate);
-
-const sortStageItems = (items) =>
-    [...items].sort((a, b) => {
-        const stateOrder = Number(b.workState === 'action_required') - Number(a.workState === 'action_required');
-        return stateOrder || sortByDateAsc(a, b);
-    });
-
-const getSortedStageItems = (processes, stageKey) => sortStageItems(processes.filter((process) => process.hiringStage === stageKey));
 
 const getFilteredStageItems = (items, filter) => (filter && filter !== 'all' ? items.filter((process) => process.workState === filter) : items);
 
@@ -415,6 +422,9 @@ export default function RecruitingPipelineTracker() {
     const [loaded, setLoaded] = useState(false);
     const [loading, setLoading] = useState(false);
     const [saving, setSaving] = useState(false);
+    const [outboxLoaded, setOutboxLoaded] = useState(false);
+    const [pendingWrites, setPendingWrites] = useState([]);
+    const [calendarSyncing, setCalendarSyncing] = useState({});
     const [view, setView] = useState('today');
     const [processes, setProcesses] = useState([]);
     const [events, setEvents] = useState([]);
@@ -430,6 +440,17 @@ export default function RecruitingPipelineTracker() {
         diagnostic: null,
         warnings: [],
     });
+    const configRef = useRef(config);
+    const pendingWritesRef = useRef(pendingWrites);
+    const flushInFlightRef = useRef(false);
+
+    useEffect(() => {
+        configRef.current = config;
+    }, [config]);
+
+    useEffect(() => {
+        pendingWritesRef.current = pendingWrites;
+    }, [pendingWrites]);
 
     const selected = useMemo(
         () => processes.find((process) => process.id === selectedId) || null,
@@ -459,11 +480,47 @@ export default function RecruitingPipelineTracker() {
     const todayWork = useMemo(() => partitionTodayItems(processes, todayISO()), [processes]);
     const todayItems = todayWork.due;
     const blockedItems = todayWork.blocked;
+    const failedPendingWrites = useMemo(() => pendingWrites.filter((mutation) => mutation.lastError), [pendingWrites]);
+    const getSyncStatus = useCallback(
+        (processId) => getProcessSyncStatus(pendingWrites, processId),
+        [pendingWrites],
+    );
 
     const showToast = useCallback((message) => {
         setToast(message);
         window.setTimeout(() => setToast(''), 2600);
     }, []);
+
+    const applyPendingWritesLocally = useCallback((queue) => {
+        const writes = Array.isArray(queue) ? queue : [];
+        if (!writes.length) return;
+        setProcesses((current) => applyPendingWritesToSnapshot({
+            processes: current,
+            events: [],
+            pendingWrites: writes,
+        }).processes);
+        setEvents((current) => applyPendingWritesToSnapshot({
+            processes: [],
+            events: current,
+            pendingWrites: writes,
+        }).events);
+    }, []);
+
+    useEffect(() => {
+        (async () => {
+            const saved = await storageGet(PENDING_WRITES_KEY);
+            const queue = Array.isArray(saved) ? saved : [];
+            setPendingWrites(queue);
+            pendingWritesRef.current = queue;
+            applyPendingWritesLocally(queue);
+            setOutboxLoaded(true);
+        })();
+    }, [applyPendingWritesLocally]);
+
+    useEffect(() => {
+        if (!outboxLoaded) return;
+        storageSet(PENDING_WRITES_KEY, pendingWrites);
+    }, [outboxLoaded, pendingWrites]);
 
     const loadFromApi = useCallback(
         async (targetConfig) => {
@@ -471,8 +528,13 @@ export default function RecruitingPipelineTracker() {
             setLoading(true);
             try {
                 const data = await callAppsScript(targetConfig, {action: 'listProcesses'});
-                setProcesses((data.processes || []).map(cleanProcess));
-                setEvents(data.events || []);
+                const snapshot = applyPendingWritesToSnapshot({
+                    processes: (data.processes || []).map(cleanProcess),
+                    events: data.events || [],
+                    pendingWrites: pendingWritesRef.current,
+                });
+                setProcesses(snapshot.processes);
+                setEvents(snapshot.events);
             } catch (error) {
                 showToast(error.message);
             } finally {
@@ -509,22 +571,38 @@ export default function RecruitingPipelineTracker() {
         if (trimmed.apiUrl) await reload(trimmed);
     };
 
-    const persistProcess = async (process, event = null) => {
+    const enqueueSaveProcess = useCallback(({process, event = null, calendarAfterSave = false}) => {
+        const mutation = createSaveProcessMutation({
+            process,
+            event,
+            calendarAfterSave,
+        });
+        setPendingWrites((current) => [...current, mutation]);
+        return mutation;
+    }, []);
+
+    const persistProcess = async (process, event = null, options = {}) => {
         setSaving(true);
         try {
             const cleaned = cleanProcess(process);
-            await callAppsScript(config, {action: 'upsertProcess', process: cleaned});
-            if (event) {
-                await callAppsScript(config, {action: 'appendEvent', processId: cleaned.id, event});
-            }
-            setProcesses((prev) => {
-                const exists = prev.some((item) => item.id === cleaned.id);
-                return exists ? prev.map((item) => (item.id === cleaned.id ? cleaned : item)) : [cleaned, ...prev];
-            });
-            if (event) setEvents((prev) => [event, ...prev.filter((item) => item.id !== event.id)]);
+            const normalizedEvent = event
+                ? {
+                    ...event,
+                    processId: cleaned.id,
+                    hiringStage: event.hiringStage || cleaned.hiringStage,
+                    workState: event.workState || cleaned.workState,
+                }
+                : null;
+            setProcesses((prev) => upsertProcessInList(prev, cleaned));
+            if (normalizedEvent) setEvents((prev) => upsertEventInList(prev, normalizedEvent));
             setDraft(null);
             setSelectedId(cleaned.id);
-            showToast('Сохранено в Google Sheet');
+            enqueueSaveProcess({
+                process: cleaned,
+                event: normalizedEvent,
+                calendarAfterSave: options.calendarAfterSave,
+            });
+            showToast('Сохранено локально, синхронизирую Google Sheet...');
             return cleaned;
         } catch (error) {
             showToast(error.message);
@@ -561,14 +639,14 @@ export default function RecruitingPipelineTracker() {
         await persistProcess(process, event);
     };
 
-    const appendEvent = async (process, type, note, patch = {}) => {
+    const appendEvent = async (process, type, note, patch = {}, options = {}) => {
         const nextProcess = cleanProcess({
             ...process,
             ...patch,
             lastEventAt: new Date().toISOString(),
         });
         const event = createEvent(process, type, note, patch);
-        return await persistProcess(nextProcess, event);
+        return await persistProcess(nextProcess, event, options);
     };
 
     const importSource = async () => {
@@ -610,26 +688,73 @@ export default function RecruitingPipelineTracker() {
         }
     };
 
-    const syncCalendar = async (process) => {
-        setSaving(true);
+    const syncCalendar = useCallback(async (process, options = {}) => {
+        setCalendarSyncing((current) => ({...current, [process.id]: true}));
         try {
-            const data = await callAppsScript(config, {
+            const data = await callAppsScript(configRef.current, {
                 action: 'syncCalendar',
                 processId: process.id,
                 process: cleanProcess(process)
             });
             if (data.process) {
                 const cleaned = cleanProcess(data.process);
-                setProcesses((prev) => prev.map((item) => (item.id === cleaned.id ? cleaned : item)));
+                setProcesses((prev) => upsertProcessInList(prev, cleaned));
             }
-            if (data.event) setEvents((prev) => [data.event, ...prev]);
+            if (data.event) setEvents((prev) => upsertEventInList(prev, data.event));
+            if (options.background) return;
             showToast('Calendar синхронизирован');
         } catch (error) {
             showToast(error.message);
         } finally {
-            setSaving(false);
+            setCalendarSyncing((current) => {
+                const next = {...current};
+                delete next[process.id];
+                return next;
+            });
         }
-    };
+    }, [showToast]);
+
+    const flushNextPendingWrite = useCallback(async () => {
+        if (!outboxLoaded || flushInFlightRef.current || !configRef.current.apiUrl) return;
+        const mutation = getFirstFlushableWrite(pendingWritesRef.current);
+        if (!mutation) return;
+
+        flushInFlightRef.current = true;
+        try {
+            const data = await callAppsScript(configRef.current, {
+                action: 'saveProcess',
+                process: mutation.process,
+                event: mutation.event || null,
+            });
+            const currentQueue = pendingWritesRef.current;
+            const hasNewerWrite = hasNewerPendingProcessWrite(currentQueue, mutation);
+            const calendarProcess = data.process ? cleanProcess(data.process) : mutation.process;
+
+            if (data.process && !hasNewerWrite) {
+                setProcesses((prev) => upsertProcessInList(prev, calendarProcess));
+            }
+            if (data.event) setEvents((prev) => upsertEventInList(prev, data.event));
+            setPendingWrites((current) => removePendingWrite(current, mutation.id));
+            if (mutation.calendarAfterSave && !hasNewerWrite) {
+                void syncCalendar(calendarProcess, {background: true});
+            }
+        } catch (error) {
+            setPendingWrites((current) => markPendingWriteFailed(current, mutation.id, error.message));
+            showToast(`Google Sheet sync failed: ${error.message}`);
+        } finally {
+            flushInFlightRef.current = false;
+        }
+    }, [outboxLoaded, showToast, syncCalendar]);
+
+    useEffect(() => {
+        if (!outboxLoaded || pendingWrites.length === 0) return;
+        void flushNextPendingWrite();
+    }, [config.apiUrl, flushNextPendingWrite, outboxLoaded, pendingWrites]);
+
+    const retryPendingSync = useCallback((mutationId) => {
+        setPendingWrites((current) => retryPendingWrite(current, mutationId));
+        showToast('Retrying Google Sheet sync...');
+    }, [showToast]);
 
     if (!loaded) {
         return (
@@ -653,6 +778,16 @@ export default function RecruitingPipelineTracker() {
                 />
             )}
 
+            {failedPendingWrites.length > 0 && (
+                <Notice
+                    tone="warning"
+                    title="Google Sheet sync failed"
+                    text={`${failedPendingWrites.length} local change(s) are safe in this browser and waiting for retry.`}
+                    actionLabel="Retry sync"
+                    onAction={() => retryPendingSync(failedPendingWrites[0].id)}
+                />
+            )}
+
             <Nav view={view} setView={setView}/>
 
             <main className="app-main px-4 pb-28 sm:px-6">
@@ -664,6 +799,7 @@ export default function RecruitingPipelineTracker() {
                         eventsByProcess={eventsByProcess}
                         onOpen={setSelectedId}
                         onAdd={() => setDraft(emptyProcess())}
+                        getSyncStatus={getSyncStatus}
                     />
                 )}
                 {view === 'funnel' && (
@@ -672,6 +808,7 @@ export default function RecruitingPipelineTracker() {
                         eventsByProcess={eventsByProcess}
                         onOpen={setSelectedId}
                         onAdd={() => setDraft(emptyProcess())}
+                        getSyncStatus={getSyncStatus}
                     />
                 )}
                 {view === 'stats' && (
@@ -682,6 +819,7 @@ export default function RecruitingPipelineTracker() {
                         todayItems={todayItems}
                         onOpen={setSelectedId}
                         onAdd={() => setDraft(emptyProcess())}
+                        getSyncStatus={getSyncStatus}
                     />
                 )}
                 {view === 'import' && (
@@ -733,6 +871,12 @@ export default function RecruitingPipelineTracker() {
                     }}
                     onEvent={appendEvent}
                     onSyncCalendar={syncCalendar}
+                    syncStatus={getSyncStatus(selected.id)}
+                    onRetrySync={() => {
+                        const failed = failedPendingWrites.find((mutation) => mutation.process?.id === selected.id);
+                        if (failed) retryPendingSync(failed.id);
+                    }}
+                    calendarSyncing={Boolean(calendarSyncing[selected.id])}
                 />
             )}
 
@@ -853,7 +997,7 @@ function Notice({tone, title, text, actionLabel, onAction}) {
     );
 }
 
-function TodayView({items, blockedItems, processes, eventsByProcess, onOpen, onAdd}) {
+function TodayView({items, blockedItems, processes, eventsByProcess, onOpen, onAdd, getSyncStatus}) {
     const riskItems = processes
         .filter((process) => process.workState === 'paused' || process.workState === 'lost')
         .slice(0, 5);
@@ -878,7 +1022,7 @@ function TodayView({items, blockedItems, processes, eventsByProcess, onOpen, onA
             ) : (
                 <div className="blocker-list">
                     {blockedItems.map((process) => (
-                        <BlockerRow key={process.id} process={process} onOpen={onOpen}/>
+                        <BlockerRow key={process.id} process={process} onOpen={onOpen} syncStatus={getSyncStatus(process.id)}/>
                     ))}
                 </div>
             )}
@@ -894,6 +1038,7 @@ function TodayView({items, blockedItems, processes, eventsByProcess, onOpen, onA
                             process={process}
                             lastEvent={(eventsByProcess.get(process.id) || [])[0]}
                             onOpen={onOpen}
+                            syncStatus={getSyncStatus(process.id)}
                         />
                     ))}
                 </div>
@@ -909,6 +1054,7 @@ function TodayView({items, blockedItems, processes, eventsByProcess, onOpen, onA
                         process={process}
                         lastEvent={(eventsByProcess.get(process.id) || [])[0]}
                         onOpen={onOpen}
+                        syncStatus={getSyncStatus(process.id)}
                     />
                 ))
             )}
@@ -1221,26 +1367,84 @@ function StatsBarRow({label, count, max, color, meta, tone = 'default'}) {
     );
 }
 
-function FunnelView({processes, eventsByProcess, onOpen, onAdd}) {
+function FunnelView({processes, eventsByProcess, onOpen, onAdd, getSyncStatus}) {
+    const [activeGroup, setActiveGroup] = useState('working');
     const [hoveredStageId, setHoveredStageId] = useState(null);
     const [pinnedStageId, setPinnedStageId] = useState(null);
     const [mobileExpandedStageId, setMobileExpandedStageId] = useState(null);
     const [stageFilters, setStageFilters] = useState({});
+    const [stageVisibleLimits, setStageVisibleLimits] = useState({});
+    const hoverOpenTimerRef = useRef(null);
+    const hoverCloseTimerRef = useRef(null);
+    const funnelIndex = useMemo(
+        () => buildFunnelStageIndex(processes, HIRING_STAGE_ORDER),
+        [processes],
+    );
+
+    const clearHoverTimers = useCallback(() => {
+        window.clearTimeout(hoverOpenTimerRef.current);
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverOpenTimerRef.current = null;
+        hoverCloseTimerRef.current = null;
+    }, []);
+
+    const resetStageVisibleLimit = useCallback((stageKey) => {
+        setStageVisibleLimits((current) => ({...current, [stageKey]: FUNNEL_PAGE_SIZE}));
+    }, []);
+
+    const cancelHoverClose = useCallback(() => {
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverCloseTimerRef.current = null;
+    }, []);
+
+    const startHoverOpen = useCallback((stageKey) => {
+        if (isCoarsePointer()) return;
+        clearHoverTimers();
+        hoverOpenTimerRef.current = window.setTimeout(() => {
+            resetStageVisibleLimit(stageKey);
+            setHoveredStageId(stageKey);
+            hoverOpenTimerRef.current = null;
+        }, 150);
+    }, [clearHoverTimers, resetStageVisibleLimit]);
+
+    const scheduleHoverClose = useCallback((stageKey) => {
+        if (isCoarsePointer()) return;
+        window.clearTimeout(hoverOpenTimerRef.current);
+        window.clearTimeout(hoverCloseTimerRef.current);
+        hoverOpenTimerRef.current = null;
+        hoverCloseTimerRef.current = window.setTimeout(() => {
+            resetStageVisibleLimit(stageKey);
+            setHoveredStageId((current) => (current === stageKey ? null : current));
+            hoverCloseTimerRef.current = null;
+        }, 200);
+    }, [resetStageVisibleLimit]);
+
+    const focusStage = useCallback((stageKey) => {
+        if (isCoarsePointer()) return;
+        clearHoverTimers();
+        resetStageVisibleLimit(stageKey);
+        setHoveredStageId(stageKey);
+    }, [clearHoverTimers, resetStageVisibleLimit]);
 
     useEffect(() => {
         const closeOpenStage = (event) => {
             const target = event.target;
             const element = target?.closest ? target : target?.parentElement;
             if (!element?.closest?.('[data-stage-folder="true"]')) {
+                clearHoverTimers();
                 setHoveredStageId(null);
                 setPinnedStageId(null);
                 setMobileExpandedStageId(null);
+                setStageVisibleLimits({});
             }
         };
 
         document.addEventListener('pointerdown', closeOpenStage);
-        return () => document.removeEventListener('pointerdown', closeOpenStage);
-    }, []);
+        return () => {
+            document.removeEventListener('pointerdown', closeOpenStage);
+            clearHoverTimers();
+        };
+    }, [clearHoverTimers]);
 
     if (processes.length === 0) {
         return (
@@ -1255,45 +1459,99 @@ function FunnelView({processes, eventsByProcess, onOpen, onAdd}) {
     }
 
     const openStageId = mobileExpandedStageId || pinnedStageId || hoveredStageId;
+    const activeGroupDefinition = FUNNEL_GROUPS.find((group) => group.key === activeGroup) || FUNNEL_GROUPS[0];
+
+    const selectGroup = (groupKey) => {
+        clearHoverTimers();
+        setActiveGroup(groupKey);
+        setHoveredStageId(null);
+        setPinnedStageId(null);
+        setMobileExpandedStageId(null);
+        setStageFilters({});
+        setStageVisibleLimits({});
+    };
 
     return (
-        <div className="funnel-grid grid gap-4 pt-4 xl:grid-cols-2">
-            {HIRING_STAGE_ORDER.map((stageKey) => {
-                const stage = HIRING_STAGES[stageKey];
-                const items = getSortedStageItems(processes, stageKey);
-                const filter = stageFilters[stageKey] || 'all';
-                const isPinned = pinnedStageId === stageKey;
-                const isOpen = openStageId === stageKey;
-                return (
-                    <StageFolder
-                        key={stageKey}
-                        stageKey={stageKey}
-                        stage={stage}
-                        items={items}
-                        filter={filter}
-                        isOpen={isOpen}
-                        isPinned={isPinned}
-                        eventsByProcess={eventsByProcess}
-                        onOpen={onOpen}
-                        onHover={setHoveredStageId}
-                        onToggle={() => {
-                            if (isCoarsePointer()) {
-                                setPinnedStageId(null);
-                                setMobileExpandedStageId((current) => (current === stageKey ? null : stageKey));
-                                return;
+        <div className="funnel-view pt-4">
+            <div className="funnel-group-toolbar" aria-label="Режим воронки">
+                {FUNNEL_GROUPS.map((group) => {
+                    const active = activeGroup === group.key;
+                    return (
+                        <button
+                            key={group.key}
+                            type="button"
+                            className={`funnel-group-button font-mono text-xs ${active ? 'is-active' : ''}`}
+                            onClick={() => selectGroup(group.key)}
+                            aria-pressed={active}
+                        >
+                            <span>{group.label}</span>
+                            <strong>{funnelIndex.totals[group.key]}</strong>
+                        </button>
+                    );
+                })}
+            </div>
+
+            <div className="funnel-grid grid gap-4 xl:grid-cols-2">
+                {HIRING_STAGE_ORDER.map((stageKey) => {
+                    const stage = HIRING_STAGES[stageKey];
+                    const stageBucket = funnelIndex.stages[stageKey];
+                    const items = stageBucket[activeGroup];
+                    const filter = stageFilters[stageKey] || 'all';
+                    const isPinned = pinnedStageId === stageKey;
+                    const isOpen = openStageId === stageKey;
+                    return (
+                        <StageFolder
+                            key={`${stageKey}:${activeGroup}`}
+                            stageKey={stageKey}
+                            stage={stage}
+                            groupKey={activeGroup}
+                            groupDefinition={activeGroupDefinition}
+                            counts={stageBucket.counts}
+                            items={items}
+                            filter={filter}
+                            visibleLimit={stageVisibleLimits[stageKey] || FUNNEL_PAGE_SIZE}
+                            isOpen={isOpen}
+                            isPinned={isPinned}
+                            eventsByProcess={eventsByProcess}
+                            onOpen={onOpen}
+                            getSyncStatus={getSyncStatus}
+                            onHoverStart={startHoverOpen}
+                            onHoverCancel={cancelHoverClose}
+                            onHoverEnd={scheduleHoverClose}
+                            onFocusStage={focusStage}
+                            onToggle={() => {
+                                clearHoverTimers();
+                                resetStageVisibleLimit(stageKey);
+                                setHoveredStageId(null);
+                                if (isCoarsePointer()) {
+                                    setPinnedStageId(null);
+                                    setMobileExpandedStageId((current) => (current === stageKey ? null : stageKey));
+                                    return;
+                                }
+                                setMobileExpandedStageId(null);
+                                setPinnedStageId((current) => (current === stageKey ? null : stageKey));
+                            }}
+                            onFilterChange={(nextFilter) => {
+                                resetStageVisibleLimit(stageKey);
+                                setStageFilters((current) => ({
+                                    ...current,
+                                    [stageKey]: nextFilter,
+                                }));
+                            }}
+                            onShowMore={(total) =>
+                                setStageVisibleLimits((current) => ({
+                                    ...current,
+                                    [stageKey]: getNextVisibleCount(
+                                        current[stageKey] || FUNNEL_PAGE_SIZE,
+                                        total,
+                                        FUNNEL_PAGE_SIZE,
+                                    ),
+                                }))
                             }
-                            setMobileExpandedStageId(null);
-                            setPinnedStageId((current) => (current === stageKey ? null : stageKey));
-                        }}
-                        onFilterChange={(nextFilter) =>
-                            setStageFilters((current) => ({
-                                ...current,
-                                [stageKey]: nextFilter,
-                            }))
-                        }
-                    />
-                );
-            })}
+                        />
+                    );
+                })}
+            </div>
         </div>
     );
 }
@@ -1301,21 +1559,32 @@ function FunnelView({processes, eventsByProcess, onOpen, onAdd}) {
 function StageFolder({
                          stageKey,
                          stage,
+                         groupKey,
+                         groupDefinition,
+                         counts,
                          items,
                          filter,
+                         visibleLimit,
                          isOpen,
                          isPinned,
                          eventsByProcess,
                          onOpen,
-                         onHover,
+                         getSyncStatus,
+                         onHoverStart,
+                         onHoverCancel,
+                         onHoverEnd,
+                         onFocusStage,
                          onToggle,
                          onFilterChange,
+                         onShowMore,
                      }) {
     const filterOptions = getStageFilterOptions(items);
     const selectedFilter = filterOptions.some((option) => option.key === filter) ? filter : 'all';
     const filteredItems = getFilteredStageItems(items, selectedFilter);
     const previewItems = getVisiblePreviewItems(items);
     const hiddenCount = Math.max(items.length - previewItems.length, 0);
+    const visibleExpandedItems = filteredItems.slice(0, visibleLimit);
+    const remainingCount = Math.max(filteredItems.length - visibleExpandedItems.length, 0);
 
     return (
         <section
@@ -1323,12 +1592,11 @@ function StageFolder({
             data-stage-key={stageKey}
             className={`stage-folder min-w-0 ${isOpen ? 'is-open' : ''} ${isPinned ? 'is-pinned' : ''}`}
             style={{'--stage-color': stage.color}}
-            onMouseEnter={() => onHover(stageKey)}
-            onMouseLeave={() => onHover((current) => (current === stageKey ? null : current))}
-            onFocus={() => onHover(stageKey)}
+            onMouseEnter={onHoverCancel}
+            onMouseLeave={() => onHoverEnd(stageKey)}
             onBlur={(event) => {
                 if (!event.currentTarget.contains(event.relatedTarget)) {
-                    onHover((current) => (current === stageKey ? null : current));
+                    onHoverEnd(stageKey);
                 }
             }}
         >
@@ -1336,20 +1604,26 @@ function StageFolder({
                 type="button"
                 className="stage-folder-head"
                 onClick={onToggle}
+                onMouseEnter={() => onHoverStart(stageKey)}
+                onFocus={() => onFocusStage(stageKey)}
                 aria-expanded={isOpen}
+                aria-controls={`stage-folder-${stageKey}-${groupKey}`}
             >
                 <span className="stage-folder-title font-display text-sm font-semibold">{stage.label}</span>
                 <span className="stage-folder-meta font-mono text-xs">
-          <span>{items.length}</span>
+          <span className="stage-folder-selected-count">{items.length}</span>
+                    {groupKey !== 'blocked' && counts.blocked > 0 && <span>{counts.blocked} блок.</span>}
+                    {groupKey !== 'closed' && counts.closed > 0 && <span>{counts.closed} заверш.</span>}
           <span className="stage-folder-indicator">{isOpen ? 'открыто' : 'папка'}</span>
         </span>
             </button>
 
             {items.length === 0 ? (
-                <InlineEmpty text="Нет процессов на этом этапе."/>
+                <InlineEmpty text={groupDefinition.empty}/>
             ) : (
                 <>
-                    <div className="stage-folder-preview" aria-hidden={isOpen ? 'true' : undefined}>
+                    {!isOpen && (
+                    <div className="stage-folder-preview">
                         <div className="stage-folder-card-stack">
                             {previewItems.map((process, index) => (
                                 <div key={process.id} className="stage-folder-preview-item"
@@ -1358,20 +1632,23 @@ function StageFolder({
                                         process={process}
                                         lastEvent={(eventsByProcess.get(process.id) || [])[0]}
                                         onOpen={onOpen}
+                                        syncStatus={getSyncStatus(process.id)}
                                     />
                                 </div>
                             ))}
                         </div>
                         {hiddenCount > 0 && (
                             <button type="button" className="stage-folder-more font-mono text-xs" onClick={onToggle}
-                                    tabIndex={isOpen ? -1 : 0}>
+                                    onMouseEnter={() => onHoverStart(stageKey)}>
                                 +{hiddenCount} ещё
                             </button>
                         )}
                     </div>
+                    )}
 
                     {isOpen && (
-                        <div className="stage-folder-expanded">
+                        <div className="stage-folder-expanded" id={`stage-folder-${stageKey}-${groupKey}`}
+                             role="region" aria-label={`${stage.label}: ${groupDefinition.label}`}>
                             <div className="stage-filter-chips">
                                 {filterOptions.map((option) => {
                                     const active = selectedFilter === option.key;
@@ -1394,14 +1671,25 @@ function StageFolder({
                                 <InlineEmpty text="Нет процессов с этим состоянием."/>
                             ) : (
                                 <div className="stage-folder-list scroll-thin" style={{overscrollBehavior: 'contain'}}>
-                                    {filteredItems.map((process) => (
+                                    {visibleExpandedItems.map((process) => (
                                         <ProcessCard
                                             key={process.id}
                                             process={process}
                                             lastEvent={(eventsByProcess.get(process.id) || [])[0]}
                                             onOpen={onOpen}
+                                            syncStatus={getSyncStatus(process.id)}
                                         />
                                     ))}
+                                    {remainingCount > 0 && (
+                                        <button
+                                            type="button"
+                                            className="stage-folder-show-more font-mono text-xs"
+                                            onClick={() => onShowMore(filteredItems.length)}
+                                            aria-label={`Показать ещё процессы, осталось ${remainingCount}`}
+                                        >
+                                            Показать ещё <span>{remainingCount}</span>
+                                        </button>
+                                    )}
                                 </div>
                             )}
                         </div>
@@ -1719,7 +2007,7 @@ function DiagnosticCard({diagnostic, expanded, onToggle, onRetry}) {
     );
 }
 
-function ProcessRow({process, lastEvent, onOpen}) {
+function ProcessRow({process, lastEvent, onOpen, syncStatus = 'synced'}) {
     const actionDate = normalizeDateOnly(process.nextActionDate);
     const overdue = actionDate && actionDate < todayISO();
     return (
@@ -1732,6 +2020,7 @@ function ProcessRow({process, lastEvent, onOpen}) {
                 <ProcessIdentity process={process}/>
                 <div className="process-date flex-shrink-0 text-right font-mono text-xs"
                      style={{color: overdue ? '#C56B5D' : '#8B92A0'}}>
+                    <SyncBadge status={syncStatus} compact/>
                     {fmtDate(process.nextActionDate)}
                     <div>{NEXT_ACTION_TYPES[process.nextActionType] || 'Действие'}</div>
                 </div>
@@ -1745,7 +2034,7 @@ function ProcessRow({process, lastEvent, onOpen}) {
     );
 }
 
-function BlockerRow({process, onOpen}) {
+function BlockerRow({process, onOpen, syncStatus = 'synced'}) {
     const reviewDate = normalizeDateOnly(process.blockerReviewDate);
     const overdue = reviewDate && reviewDate < todayISO();
     return (
@@ -1766,6 +2055,7 @@ function BlockerRow({process, onOpen}) {
                 </div>
                 <div className="flex-shrink-0 text-right font-mono text-xs"
                      style={{color: overdue ? '#C56B5D' : '#8B92A0'}}>
+                    <SyncBadge status={syncStatus} compact/>
                     <div>{reviewDate ? fmtDate(reviewDate) : 'Без даты'}</div>
                     <div>{overdue ? 'проверить' : 'контроль'}</div>
                 </div>
@@ -1774,7 +2064,7 @@ function BlockerRow({process, onOpen}) {
     );
 }
 
-function ProcessCard({process, lastEvent, onOpen}) {
+function ProcessCard({process, lastEvent, onOpen, syncStatus = 'synced'}) {
     const vacancyRole = getVacancyRole(process);
     const hasVacancyMeta = vacancyRole || process.salary || process.location;
 
@@ -1787,6 +2077,7 @@ function ProcessCard({process, lastEvent, onOpen}) {
             <div className="process-card-head flex items-start justify-between gap-3">
                 <ProcessIdentity process={process}/>
                 <div className="process-card-pills flex flex-wrap justify-end gap-1.5">
+                    <SyncBadge status={syncStatus}/>
                     {isProcessBlocked(process) && <BlockerBadge process={process}/>}
                     <StatePill state={process.workState}/>
                 </div>
@@ -1839,6 +2130,26 @@ function BlockerBadge({process, compact = false}) {
     );
 }
 
+function SyncBadge({status, compact = false}) {
+    if (!status || status === 'synced') return null;
+    const failed = status === 'failed';
+    return (
+        <span
+            className="inline-flex flex-shrink-0 items-center gap-1 px-2 py-1 font-mono text-xs"
+            style={{
+                border: `1px solid ${failed ? '#C56B5D' : '#E8A33D'}`,
+                color: failed ? '#C56B5D' : '#E8A33D',
+                borderRadius: 999,
+                background: failed ? 'rgba(197, 107, 93, 0.08)' : 'rgba(232, 163, 61, 0.08)',
+            }}
+            title={failed ? 'Google Sheet sync failed' : 'Syncing to Google Sheet'}
+        >
+            {failed ? <CircleAlert size={12}/> : <RefreshCw size={12}/>}
+            {compact ? (failed ? 'fail' : 'sync') : failed ? 'Sync failed' : 'Syncing'}
+        </span>
+    );
+}
+
 function ProcessIdentity({process}) {
     const stage = HIRING_STAGES[process.hiringStage] || HIRING_STAGES.application;
     return (
@@ -1879,7 +2190,18 @@ function StatePill({state}) {
     );
 }
 
-function ProcessDrawer({process, events, saving, onClose, onEdit, onEvent, onSyncCalendar}) {
+function ProcessDrawer({
+                           process,
+                           events,
+                           saving,
+                           onClose,
+                           onEdit,
+                           onEvent,
+                           onSyncCalendar,
+                           syncStatus = 'synced',
+                           onRetrySync,
+                           calendarSyncing = false,
+                       }) {
     const [eventDraft, setEventDraft] = useState({note: ''});
     const [stateAction, setStateAction] = useState('');
     const [stateDraft, setStateDraft] = useState({reason: '', note: '', reviewDate: addDays(todayISO(), 7)});
@@ -1902,7 +2224,7 @@ function ProcessDrawer({process, events, saving, onClose, onEdit, onEvent, onSyn
                 nextActionDate: addDays(todayISO(), 3),
                 nextActionType: 'follow_up',
                 nextActionNote: 'Проверить, ответил ли рекрутер',
-            });
+            }, {calendarAfterSave: true});
         } else if (type === 'reply_received') {
             savedProcess = await onEvent(process, type, eventDraft.note || 'Получен ответ', {workState: 'active'});
         } else if (type === 'interview_scheduled') {
@@ -1911,7 +2233,7 @@ function ProcessDrawer({process, events, saving, onClose, onEdit, onEvent, onSyn
                 nextActionType: 'interview',
                 nextActionDate: process.nextActionDate || todayISO(),
                 nextActionNote: process.nextActionNote || 'Подготовиться к интервью',
-            });
+            }, {calendarAfterSave: true});
         } else if (type === 'offer_received') {
             savedProcess = await onEvent(process, type, eventDraft.note || 'Получен оффер', {
                 hiringStage: 'offer',
@@ -1919,7 +2241,7 @@ function ProcessDrawer({process, events, saving, onClose, onEdit, onEvent, onSyn
                 nextActionType: 'decision',
                 nextActionDate: addDays(todayISO(), 2),
                 nextActionNote: 'Принять решение по офферу',
-            });
+            }, {calendarAfterSave: true});
         } else if (type === 'offer_accept') {
             savedProcess = await onEvent(process, 'offer_decided', eventDraft.note || 'Оффер принят', {
                 hiringStage: 'offer',
@@ -1937,9 +2259,7 @@ function ProcessDrawer({process, events, saving, onClose, onEdit, onEvent, onSyn
         } else {
             savedProcess = await onEvent(process, type, eventDraft.note || EVENT_TYPES[type]?.label || type);
         }
-        if (savedProcess && ['message_sent', 'interview_scheduled', 'offer_received'].includes(type)) {
-            await onSyncCalendar(savedProcess);
-        }
+        void savedProcess;
         setEventDraft({note: ''});
     };
 
@@ -2075,14 +2395,32 @@ function ProcessDrawer({process, events, saving, onClose, onEdit, onEvent, onSyn
                     </a>
                 )}
 
+                {syncStatus !== 'synced' && (
+                    <div className="mt-4 flex flex-wrap items-center gap-2 font-mono text-xs"
+                         style={{color: syncStatus === 'failed' ? '#C56B5D' : '#E8A33D'}}>
+                        <SyncBadge status={syncStatus}/>
+                        <span>
+                            {syncStatus === 'failed'
+                                ? 'Local changes are safe here, but Google Sheet sync failed.'
+                                : 'Local changes are syncing to Google Sheet.'}
+                        </span>
+                        {syncStatus === 'failed' && (
+                            <button type="button" onClick={onRetrySync} className="px-2 py-1 font-mono text-xs"
+                                    style={secondaryButtonStyle}>
+                                Retry sync
+                            </button>
+                        )}
+                    </div>
+                )}
+
                 <div className="mt-5 flex flex-wrap gap-2">
                     <button onClick={onEdit} className="px-3 py-2 font-mono text-xs" style={secondaryButtonStyle}>
                         Редактировать
                     </button>
-                    <button onClick={() => onSyncCalendar(process)} disabled={saving}
+                    <button onClick={() => onSyncCalendar(process)} disabled={calendarSyncing}
                             className="px-3 py-2 font-mono text-xs" style={secondaryButtonStyle}>
             <span className="inline-flex items-center gap-1">
-              <CalendarDays size={14}/> {process.calendarEventId ? 'Update Calendar' : 'Sync Calendar'}
+              <CalendarDays size={14}/> {calendarSyncing ? 'Syncing Calendar...' : process.calendarEventId ? 'Update Calendar' : 'Sync Calendar'}
             </span>
                     </button>
                 </div>

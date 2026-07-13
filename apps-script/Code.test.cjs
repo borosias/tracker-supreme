@@ -173,10 +173,24 @@ test('uses public LinkedIn metadata before checking Apify credentials', () => {
   assert.equal(result.processDraft.recruiterName, 'Ada Lovelace');
 });
 
-test('builds the current free Actor input contract', () => {
+test('builds the current default Actor input contract', () => {
   const { buildLinkedinActorInput_ } = loadAppsScript();
 
-  const input = buildLinkedinActorInput_('https://www.linkedin.com/in/example');
+  const input = buildLinkedinActorInput_(
+    'https://www.linkedin.com/in/example',
+    'apimaestro~linkedin-profile-detail',
+  );
+
+  assert.deepEqual(JSON.parse(JSON.stringify(input)), {
+    username: 'https://www.linkedin.com/in/example',
+    includeEmail: false,
+  });
+});
+
+test('keeps the legacy input contract for a custom Actor override', () => {
+  const { buildLinkedinActorInput_ } = loadAppsScript();
+
+  const input = buildLinkedinActorInput_('https://www.linkedin.com/in/example', 'custom~linkedin-actor');
 
   assert.deepEqual(JSON.parse(JSON.stringify(input)), {
     profileUrls: [{ url: 'https://www.linkedin.com/in/example' }],
@@ -184,7 +198,16 @@ test('builds the current free Actor input contract', () => {
   });
 });
 
-test('normalizes the current free Actor output contract', () => {
+test('migrates the removed default Actor ID even when it remains in Script Properties', () => {
+  const { resolveLinkedinActorId_ } = loadAppsScript();
+
+  assert.equal(
+    resolveLinkedinActorId_('scrapers-hub~linkedin-profile-details-scraper-email-no-cookies-required'),
+    'apimaestro~linkedin-profile-detail',
+  );
+});
+
+test('normalizes the current default Actor output contract', () => {
   const { normalizeLinkedinActorMetadata_ } = loadAppsScript();
 
   const metadata = normalizeLinkedinActorMetadata_(
@@ -292,7 +315,7 @@ test('keeps legacy Actor output compatible with an APIFY_ACTOR_ID override', () 
   assert.equal(metadata.location, 'New York, United States');
 });
 
-test('falls back to the current free Actor when public metadata is blocked', () => {
+test('falls back to the current default Actor when public metadata is blocked', () => {
   const calls = [];
   const UrlFetchApp = {
     fetch(url, options) {
@@ -334,14 +357,74 @@ test('falls back to the current free Actor when public metadata is blocked', () 
   const result = enrichLinkedin_('https://www.linkedin.com/in/example');
 
   assert.equal(calls.length, 2);
-  assert.match(calls[1].url, /scrapers-hub~linkedin-profile-details-scraper-email-no-cookies-required/);
+  assert.match(calls[1].url, /apimaestro~linkedin-profile-detail/);
   assert.deepEqual(JSON.parse(calls[1].options.payload), {
-    profileUrls: [{ url: 'https://www.linkedin.com/in/example' }],
+    username: 'https://www.linkedin.com/in/example',
     includeEmail: false,
   });
   assert.equal(result.confidence, 'high');
   assert.equal(result.processDraft.recruiterName, 'Ada Lovelace');
   assert.equal(result.processDraft.companyName, 'Analytical Engines');
+});
+
+test('does not leak Apify fetch state into the Apps Script global scope', () => {
+  let call = 0;
+  const UrlFetchApp = {
+    fetch() {
+      call += 1;
+      return call === 1
+        ? {
+            getResponseCode: () => 999,
+            getContentText: () => '',
+          }
+        : {
+            getResponseCode: () => 200,
+            getContentText: () => '{invalid-json',
+          };
+    },
+  };
+  const PropertiesService = {
+    getScriptProperties: () => ({ getProperty: (key) => (key === 'APIFY_TOKEN' ? 'test-token' : '') }),
+  };
+  const api = loadAppsScript({ UrlFetchApp, PropertiesService });
+
+  const result = api.enrichLinkedin_('https://www.linkedin.com/in/example');
+
+  assert.equal(result.reasonCode, 'APIFY_PARSE_ERROR');
+  assert.equal(Object.prototype.hasOwnProperty.call(api, 'fetchCompleted'), false);
+});
+
+test('reports an unavailable custom Actor explicitly', () => {
+  let call = 0;
+  const UrlFetchApp = {
+    fetch() {
+      call += 1;
+      return call === 1
+        ? {
+            getResponseCode: () => 999,
+            getContentText: () => '',
+          }
+        : {
+            getResponseCode: () => 404,
+            getContentText: () => JSON.stringify({ error: { type: 'record-or-token-not-found' } }),
+          };
+    },
+  };
+  const PropertiesService = {
+    getScriptProperties: () => ({
+      getProperty(key) {
+        if (key === 'APIFY_TOKEN') return 'test-token';
+        if (key === 'APIFY_ACTOR_ID') return 'deleted~actor';
+        return '';
+      },
+    }),
+  };
+  const { enrichLinkedin_ } = loadAppsScript({ UrlFetchApp, PropertiesService });
+
+  const result = enrichLinkedin_('https://www.linkedin.com/in/example');
+
+  assert.equal(result.reasonCode, 'APIFY_ACTOR_UNAVAILABLE');
+  assert.match(result.message, /Actor недоступен/);
 });
 
 test('drops masked recruiter titles and keeps the default target vacancy role', () => {
@@ -446,8 +529,13 @@ test('schema evolution preserves existing and custom columns while appending mis
 
 function createMemorySheet(headers) {
   const rows = [];
+  const stats = {
+    appendRows: 0,
+    rowSetValues: 0,
+  };
   return {
     _rows: rows,
+    _stats: stats,
     getLastColumn: () => headers.length,
     getLastRow: () => rows.length + 1,
     getRange(row, column, numRows, numColumns) {
@@ -466,14 +554,112 @@ function createMemorySheet(headers) {
           values.forEach((value, index) => {
             rows[row - 2 + index] = value;
           });
+          stats.rowSetValues += values.length;
         },
       };
     },
     appendRow(row) {
+      stats.appendRows += 1;
       rows.push(row);
     },
   };
 }
+
+test('saveProcess stores a process and event in one action without touching the process twice', () => {
+  const sheets = {
+    Processes: createMemorySheet([
+      'id',
+      'title',
+      'role',
+      'nextActionDate',
+      'lastEventAt',
+      'createdAt',
+      'updatedAt',
+    ]),
+    Events: createMemorySheet(['id', 'processId', 'type', 'occurredAt', 'title', 'note']),
+  };
+  const spreadsheet = {
+    getSheetByName(name) {
+      return sheets[name];
+    },
+  };
+  const SpreadsheetApp = {
+    getActiveSpreadsheet: () => spreadsheet,
+  };
+  const PropertiesService = {
+    getScriptProperties: () => ({ getProperty: () => '' }),
+  };
+  const { saveProcess_ } = loadAppsScript({ SpreadsheetApp, PropertiesService });
+
+  const result = saveProcess_({
+    process: {
+      id: 'proc_1',
+      title: 'Frontend role',
+      role: '******',
+      nextActionDate: '2026-06-24',
+    },
+    event: {
+      id: 'evt_1',
+      type: 'created',
+      occurredAt: '2026-06-23T10:00:00.000Z',
+      note: 'Created from optimistic save',
+    },
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.process.id, 'proc_1');
+  assert.equal(result.process.role, 'Senior Frontend Developer');
+  assert.equal(result.process.lastEventAt, '2026-06-23T10:00:00.000Z');
+  assert.equal(result.event.id, 'evt_1');
+  assert.equal(sheets.Processes._rows.length, 1);
+  assert.equal(sheets.Events._rows.length, 1);
+  assert.equal(sheets.Processes._stats.rowSetValues, 0);
+});
+
+test('saveProcess updates a repeated event id instead of appending a duplicate', () => {
+  const sheets = {
+    Processes: createMemorySheet([
+      'id',
+      'title',
+      'role',
+      'nextActionDate',
+      'lastEventAt',
+      'createdAt',
+      'updatedAt',
+    ]),
+    Events: createMemorySheet(['id', 'processId', 'type', 'occurredAt', 'title', 'note']),
+  };
+  const spreadsheet = {
+    getSheetByName(name) {
+      return sheets[name];
+    },
+  };
+  const SpreadsheetApp = {
+    getActiveSpreadsheet: () => spreadsheet,
+  };
+  const PropertiesService = {
+    getScriptProperties: () => ({ getProperty: () => '' }),
+  };
+  const { saveProcess_ } = loadAppsScript({ SpreadsheetApp, PropertiesService });
+
+  saveProcess_({
+    process: { id: 'proc_1', title: 'Frontend role', nextActionDate: '2026-06-24' },
+    event: { id: 'evt_1', type: 'created', occurredAt: '2026-06-23T10:00:00.000Z', note: 'First note' },
+  });
+  const result = saveProcess_({
+    process: { id: 'proc_1', title: 'Frontend role updated', nextActionDate: '2026-06-25' },
+    event: { id: 'evt_1', type: 'created', occurredAt: '2026-06-23T11:00:00.000Z', note: 'Updated note' },
+  });
+
+  const eventHeaders = ['id', 'processId', 'type', 'occurredAt', 'title', 'note'];
+  const noteIndex = eventHeaders.indexOf('note');
+
+  assert.equal(result.process.title, 'Frontend role updated');
+  assert.equal(sheets.Processes._rows.length, 1);
+  assert.equal(sheets.Events._rows.length, 1);
+  assert.equal(sheets.Events._rows[0][noteIndex], 'Updated note');
+  assert.equal(sheets.Events._stats.rowSetValues, 1);
+});
 
 test('creates a timed Calendar event for follow-up when nextActionTime is set', () => {
   const sheets = {
