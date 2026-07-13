@@ -87,7 +87,10 @@ const SHEETS = {
 const HIRING_STAGE_DEFAULT = 'application';
 const WORK_STATE_DEFAULT = 'active';
 const DEFAULT_TARGET_ROLE = 'Senior Frontend Developer';
-const DEFAULT_APIFY_ACTOR_ID = 'scrapers-hub~linkedin-profile-details-scraper-email-no-cookies-required';
+const DEFAULT_APIFY_ACTOR_ID = 'apimaestro~linkedin-profile-detail';
+const REMOVED_APIFY_ACTOR_IDS = [
+  'scrapers-hub~linkedin-profile-details-scraper-email-no-cookies-required',
+];
 const DIAGNOSTIC_MAX_ROWS = 500;
 const SCHEMA_VERSION = '2026-07-09-v1-optimistic-save';
 const HEADER_CACHE = {};
@@ -852,7 +855,18 @@ function linkedinMetadataToProcessDraft_(metadata) {
   };
 }
 
-function buildLinkedinActorInput_(linkedinUrl) {
+function resolveLinkedinActorId_(configuredActorId) {
+  const actorId = String(configuredActorId || '').trim();
+  return !actorId || REMOVED_APIFY_ACTOR_IDS.indexOf(actorId) >= 0 ? DEFAULT_APIFY_ACTOR_ID : actorId;
+}
+
+function buildLinkedinActorInput_(linkedinUrl, actorId) {
+  if (actorId === DEFAULT_APIFY_ACTOR_ID) {
+    return {
+      username: linkedinUrl,
+      includeEmail: false,
+    };
+  }
   return {
     profileUrls: [{ url: linkedinUrl }],
     includeEmail: false,
@@ -1040,7 +1054,7 @@ function enrichLinkedin_(linkedinUrl, diagnostic) {
   const configStartedAt = Date.now();
   const properties = PropertiesService.getScriptProperties();
   const token = properties.getProperty('APIFY_TOKEN');
-  const actorId = properties.getProperty('APIFY_ACTOR_ID') || DEFAULT_APIFY_ACTOR_ID;
+  const actorId = resolveLinkedinActorId_(properties.getProperty('APIFY_ACTOR_ID'));
   if (!token) {
     addDiagnosticStage_(diagnostic, 'apify_config', 'failed', 'APIFY_NOT_CONFIGURED', 'APIFY_TOKEN не настроен', Date.now() - configStartedAt, {
       actorId: actorId,
@@ -1059,6 +1073,7 @@ function enrichLinkedin_(linkedinUrl, diagnostic) {
   });
 
   const fetchStartedAt = Date.now();
+  let fetchCompleted = false;
   try {
     const endpoint =
       'https://api.apify.com/v2/acts/' +
@@ -1071,12 +1086,15 @@ function enrichLinkedin_(linkedinUrl, diagnostic) {
         Authorization: 'Bearer ' + token,
         'Content-Type': 'application/json',
       },
-      payload: JSON.stringify(buildLinkedinActorInput_(linkedinUrl)),
+      payload: JSON.stringify(buildLinkedinActorInput_(linkedinUrl, actorId)),
     });
     const code = response.getResponseCode();
     const body = response.getContentText() || '[]';
     if (code < 200 || code >= 300) {
-      addDiagnosticStage_(diagnostic, 'apify_fetch', 'failed', 'APIFY_HTTP_ERROR', 'Apify вернул HTTP ' + code, Date.now() - fetchStartedAt, {
+      const actorUnavailable = code === 404;
+      const reasonCode = actorUnavailable ? 'APIFY_ACTOR_UNAVAILABLE' : 'APIFY_HTTP_ERROR';
+      const responseMessage = actorUnavailable ? 'Apify Actor недоступен' : 'Apify вернул HTTP ' + code;
+      addDiagnosticStage_(diagnostic, 'apify_fetch', 'failed', reasonCode, responseMessage, Date.now() - fetchStartedAt, {
         httpStatus: code,
         contentType: getResponseHeader_(response, 'Content-Type'),
         bodyLength: body.length,
@@ -1088,8 +1106,10 @@ function enrichLinkedin_(linkedinUrl, diagnostic) {
         warnings: publicResult.warnings.concat(['Apify returned HTTP ' + code]),
         processDraft: parseGenericSource_('linkedin', linkedinUrl, ''),
         provider: 'manual',
-        reasonCode: 'APIFY_HTTP_ERROR',
-        message: 'Открыт ручной черновик: Apify вернул ошибку',
+        reasonCode: reasonCode,
+        message: actorUnavailable
+          ? 'Открыт ручной черновик: Apify Actor недоступен'
+          : 'Открыт ручной черновик: Apify вернул ошибку',
       };
     }
 
