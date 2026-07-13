@@ -12,7 +12,6 @@
 3. Paste `apps-script/Code.gs` into `Code.gs`.
 4. Open `Project Settings -> Script Properties` and add:
    - `APIFY_TOKEN`: optional. Used only as a fallback when public LinkedIn metadata is unavailable.
-   - `APIFY_ACTOR_ID`: optional. Overrides the default fallback Actor.
    - `SHARED_SECRET`: optional, but recommended. Use the same value in the tracker API settings.
    - `SPREADSHEET_ID`: optional if the script is bound to the Sheet; required only for standalone Apps Script projects.
 5. Deploy as `Web app`:
@@ -41,8 +40,6 @@ Use `waiting` only after an outbound action was completed and an external reply 
 
 - LinkedIn: Apps Script first reads public JSON-LD/OpenGraph profile metadata directly. This path is free and does not call Apify.
 - LinkedIn fallback: if the public response is blocked or has no metadata and `APIFY_TOKEN` is configured, Apps Script calls `apimaestro~linkedin-profile-detail`. The Actor accepts one profile URL through `username`, does not require LinkedIn cookies, and is billed by Apify per successful result.
-- Removed Actor migration: the former `scrapers-hub~linkedin-profile-details-scraper-email-no-cookies-required` value is automatically redirected to the current default, including when it remains in `APIFY_ACTOR_ID`.
-- Custom Actor override: `APIFY_ACTOR_ID` can still switch providers without a code deployment. Custom Actors receive the legacy `{ profileUrls: [{ url }], includeEmail: false }` input contract and must return one profile record in the default dataset.
 - Provider independence: enrichment failure never blocks creating a process; the tracker preserves the URL and opens a manual draft.
 - Masked provider values such as `******` are treated as missing data. The recruiter title remains empty instead of storing the mask, while the vacancy role defaults to `Senior Frontend Developer` because LinkedIn profile parsing cannot infer the vacancy discussed in direct messages.
 - Djinni: the tracker sends URL/text to Apps Script; Apps Script parses pasted public text and preserves the raw source.

@@ -176,35 +176,12 @@ test('uses public LinkedIn metadata before checking Apify credentials', () => {
 test('builds the current default Actor input contract', () => {
   const { buildLinkedinActorInput_ } = loadAppsScript();
 
-  const input = buildLinkedinActorInput_(
-    'https://www.linkedin.com/in/example',
-    'apimaestro~linkedin-profile-detail',
-  );
+  const input = buildLinkedinActorInput_('https://www.linkedin.com/in/example');
 
   assert.deepEqual(JSON.parse(JSON.stringify(input)), {
     username: 'https://www.linkedin.com/in/example',
     includeEmail: false,
   });
-});
-
-test('keeps the legacy input contract for a custom Actor override', () => {
-  const { buildLinkedinActorInput_ } = loadAppsScript();
-
-  const input = buildLinkedinActorInput_('https://www.linkedin.com/in/example', 'custom~linkedin-actor');
-
-  assert.deepEqual(JSON.parse(JSON.stringify(input)), {
-    profileUrls: [{ url: 'https://www.linkedin.com/in/example' }],
-    includeEmail: false,
-  });
-});
-
-test('migrates the removed default Actor ID even when it remains in Script Properties', () => {
-  const { resolveLinkedinActorId_ } = loadAppsScript();
-
-  assert.equal(
-    resolveLinkedinActorId_('scrapers-hub~linkedin-profile-details-scraper-email-no-cookies-required'),
-    'apimaestro~linkedin-profile-detail',
-  );
 });
 
 test('normalizes the current default Actor output contract', () => {
@@ -294,7 +271,7 @@ test('returns a manual draft when the Actor only returns placeholders', () => {
   assert.match(result.warnings.join(' '), /usable profile data/i);
 });
 
-test('keeps legacy Actor output compatible with an APIFY_ACTOR_ID override', () => {
+test('normalizes alternate profile wrappers from the supported Actor', () => {
   const { normalizeLinkedinActorMetadata_ } = loadAppsScript();
 
   const metadata = normalizeLinkedinActorMetadata_(
@@ -315,7 +292,7 @@ test('keeps legacy Actor output compatible with an APIFY_ACTOR_ID override', () 
   assert.equal(metadata.location, 'New York, United States');
 });
 
-test('falls back to the current default Actor when public metadata is blocked', () => {
+test('always uses the supported Actor when public metadata is blocked', () => {
   const calls = [];
   const UrlFetchApp = {
     fetch(url, options) {
@@ -347,6 +324,7 @@ test('falls back to the current default Actor when public metadata is blocked', 
       return {
         getProperty(key) {
           if (key === 'APIFY_TOKEN') return 'test-token';
+          if (key === 'APIFY_ACTOR_ID') return 'custom~legacy-actor';
           return '';
         },
       };
@@ -394,7 +372,7 @@ test('does not leak Apify fetch state into the Apps Script global scope', () => 
   assert.equal(Object.prototype.hasOwnProperty.call(api, 'fetchCompleted'), false);
 });
 
-test('reports an unavailable custom Actor explicitly', () => {
+test('reports the supported Actor as unavailable when Apify returns 404', () => {
   let call = 0;
   const UrlFetchApp = {
     fetch() {
@@ -414,7 +392,6 @@ test('reports an unavailable custom Actor explicitly', () => {
     getScriptProperties: () => ({
       getProperty(key) {
         if (key === 'APIFY_TOKEN') return 'test-token';
-        if (key === 'APIFY_ACTOR_ID') return 'deleted~actor';
         return '';
       },
     }),

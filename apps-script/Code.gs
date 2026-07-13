@@ -88,9 +88,6 @@ const HIRING_STAGE_DEFAULT = 'application';
 const WORK_STATE_DEFAULT = 'active';
 const DEFAULT_TARGET_ROLE = 'Senior Frontend Developer';
 const DEFAULT_APIFY_ACTOR_ID = 'apimaestro~linkedin-profile-detail';
-const REMOVED_APIFY_ACTOR_IDS = [
-  'scrapers-hub~linkedin-profile-details-scraper-email-no-cookies-required',
-];
 const DIAGNOSTIC_MAX_ROWS = 500;
 const SCHEMA_VERSION = '2026-07-09-v1-optimistic-save';
 const HEADER_CACHE = {};
@@ -855,20 +852,9 @@ function linkedinMetadataToProcessDraft_(metadata) {
   };
 }
 
-function resolveLinkedinActorId_(configuredActorId) {
-  const actorId = String(configuredActorId || '').trim();
-  return !actorId || REMOVED_APIFY_ACTOR_IDS.indexOf(actorId) >= 0 ? DEFAULT_APIFY_ACTOR_ID : actorId;
-}
-
-function buildLinkedinActorInput_(linkedinUrl, actorId) {
-  if (actorId === DEFAULT_APIFY_ACTOR_ID) {
-    return {
-      username: linkedinUrl,
-      includeEmail: false,
-    };
-  }
+function buildLinkedinActorInput_(linkedinUrl) {
   return {
-    profileUrls: [{ url: linkedinUrl }],
+    username: linkedinUrl,
     includeEmail: false,
   };
 }
@@ -1054,7 +1040,7 @@ function enrichLinkedin_(linkedinUrl, diagnostic) {
   const configStartedAt = Date.now();
   const properties = PropertiesService.getScriptProperties();
   const token = properties.getProperty('APIFY_TOKEN');
-  const actorId = resolveLinkedinActorId_(properties.getProperty('APIFY_ACTOR_ID'));
+  const actorId = DEFAULT_APIFY_ACTOR_ID;
   if (!token) {
     addDiagnosticStage_(diagnostic, 'apify_config', 'failed', 'APIFY_NOT_CONFIGURED', 'APIFY_TOKEN не настроен', Date.now() - configStartedAt, {
       actorId: actorId,
@@ -1086,7 +1072,7 @@ function enrichLinkedin_(linkedinUrl, diagnostic) {
         Authorization: 'Bearer ' + token,
         'Content-Type': 'application/json',
       },
-      payload: JSON.stringify(buildLinkedinActorInput_(linkedinUrl, actorId)),
+      payload: JSON.stringify(buildLinkedinActorInput_(linkedinUrl)),
     });
     const code = response.getResponseCode();
     const body = response.getContentText() || '[]';
