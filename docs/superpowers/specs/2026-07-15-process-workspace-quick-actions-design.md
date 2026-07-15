@@ -1,6 +1,6 @@
 # Process Workspace, Quick Actions, Djinni Import, and Theme Design
 
-**Status:** approved direction, pending written-spec review
+**Status:** approved
 **Date:** 2026-07-15
 
 ## 1. Goal
