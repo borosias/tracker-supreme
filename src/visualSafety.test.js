@@ -38,6 +38,13 @@ function themeTokens(selector) {
   );
 }
 
+function cssDeclarations(stylesheet, selector) {
+  const rules = [...stylesheet.matchAll(/([^{}]+)\{([^{}]*)\}/g)]
+    .filter(([, selectors]) => selectors.split(',').some((candidate) => candidate.trim() === selector));
+  assert.ok(rules.length, `${selector} rule should exist`);
+  return rules.map((rule) => rule[2]).join('\n');
+}
+
 test('light and dark themes expose the shared semantic token contract', () => {
   for (const selector of [':root', ':root[data-theme="dark"]', ':root[data-theme="light"]']) {
     assert.ok(indexCss.includes(selector), `${selector} should be defined`);
@@ -150,6 +157,102 @@ test('adaptive process workspace replaces the overlay drawer', () => {
   assert.match(trackerSource, /className="process-workspace"/);
   assert.match(workspaceCss, /@media\s*\(min-width:\s*1100px\)/);
   assert.match(workspaceCss, /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+clamp\(420px,\s*36vw,\s*640px\)/);
+});
+
+test('dense process workspace keeps ordinary copy readable and reserves mono for metadata', () => {
+  for (const selector of [
+    '.process-list-item__source',
+    '.process-action-menu__popover button',
+    '.process-detail__action-form > p',
+    '.process-detail__fact strong',
+    '.process-detail__blocker p',
+    '.process-detail__source-text p',
+    '.process-detail__event p',
+  ]) {
+    const declarations = cssDeclarations(workspaceCss, selector);
+    assert.match(declarations, /font-family:\s*var\(--font-ui\)/, `${selector} should use the UI font`);
+    assert.match(declarations, /font-size:\s*0\.875rem/, `${selector} should render at 14px`);
+    assert.match(declarations, /line-height:\s*(?:1\.[4-9]|[2-9])/, `${selector} should have a readable line height`);
+  }
+
+  for (const selector of [
+    '.process-list-item__status',
+    '.process-detail__fact span',
+    '.process-detail__event small',
+  ]) {
+    assert.match(cssDeclarations(workspaceCss, selector), /font-size:\s*0\.75rem/, `${selector} should render at least 12px`);
+  }
+
+  assert.match(cssDeclarations(workspaceCss, '.process-list-item__next'), /font-family:\s*var\(--font-mono\)/);
+  assert.match(cssDeclarations(workspaceCss, '.process-detail__event small'), /font-family:\s*var\(--font-mono\)/);
+});
+
+test('selected process rows expose their state without losing the blocker rail', () => {
+  assert.match(workspaceSource, /aria-current=\{selected \? 'true' : undefined\}/);
+  assert.match(workspaceSource, /selected\s*&&\s*<span className="process-list-item__selected-marker">Открыт<\/span>/);
+
+  const selectedRule = cssDeclarations(workspaceCss, '.process-list-item--selected');
+  assert.match(selectedRule, /border-color:\s*var\(--color-accent\)/);
+
+  const selectedBlockerRule = cssDeclarations(workspaceCss, '.process-list-item--blocker.process-list-item--selected');
+  assert.match(selectedBlockerRule, /border-left-color:\s*var\(--color-warning\)/);
+
+  const markerRule = cssDeclarations(workspaceCss, '.process-list-item__selected-marker');
+  assert.match(markerRule, /color:\s*var\(--color-accent\)/);
+});
+
+test('process rows share a line with tools only on extra-wide screens', () => {
+  assert.match(
+    workspaceCss,
+    /@media\s*\(min-width:\s*1300px\)[\s\S]*?\.process-list-item\s*\{[\s\S]*?grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/,
+  );
+
+  const baseRowRule = workspaceCss.match(/(?:^|\n)\.process-list-item\s*\{([^{}]*)\}/)?.[1] || '';
+  assert.match(baseRowRule, /grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  assert.doesNotMatch(baseRowRule, /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/);
+});
+
+test('blocker details and process facts adapt without collapsing their content', () => {
+  assert.match(workspaceSource, /className="process-detail__blocker-copy"/);
+  assert.match(workspaceSource, /className="process-detail__blocker-reason"/);
+  assert.match(workspaceSource, /className="process-detail__blocker-note"/);
+  assert.match(workspaceSource, /className="process-detail__blocker-review"/);
+
+  const blockerCopyRule = cssDeclarations(workspaceCss, '.process-detail__blocker-copy');
+  assert.match(blockerCopyRule, /display:\s*grid/);
+  assert.match(blockerCopyRule, /gap:\s*(?:0\.25rem|[3-9]px)/);
+
+  const factsRule = cssDeclarations(workspaceCss, '.process-detail__facts');
+  assert.match(factsRule, /repeat\(auto-fit,\s*minmax\(min\(100%,\s*12rem\),\s*1fr\)\)/);
+  assert.match(
+    cssDeclarations(workspaceCss, '.process-detail__fact:last-child:nth-child(odd)'),
+    /grid-column:\s*1\s*\/\s*-1/,
+  );
+  assert.match(workspaceSource, /process\.salary\s*&&\s*<DetailFact[^>]*label="Salary"[^>]*value=\{process\.salary\}/);
+});
+
+test('inspector keeps one primary Edit control and closes overflow menus before actions', () => {
+  assert.match(workspaceSource, /className="process-detail__edit"[\s\S]*aria-label="Редактировать процесс"/);
+
+  const detailComponent = workspaceSource.slice(workspaceSource.indexOf('export function ProcessWorkspaceDetail'));
+  assert.doesNotMatch(detailComponent, /\/>Редактировать<\/button>/);
+  assert.match(workspaceSource, /const detailSupporting = \(policy\.supporting \|\| \[\]\)\.filter\(\(actionId\) => !\['edit', 'sync_calendar'\]\.includes\(actionId\)\)/);
+  const utilitySection = workspaceSource.match(/<section className="process-detail__utility-actions">([\s\S]*?)<\/section>/)?.[1] || '';
+  assert.doesNotMatch(utilitySection, /Редактировать/);
+  assert.match(utilitySection, /Calendar/);
+
+  const popoverRule = cssDeclarations(workspaceCss, '.process-action-menu__popover');
+  assert.match(popoverRule, /max-width:\s*min\(22rem,\s*calc\(100vw\s*-\s*1\.5rem\)\)/);
+  assert.match(popoverRule, /max-height:/);
+  assert.match(popoverRule, /overflow-y:\s*auto/);
+
+  assert.match(workspaceSource, /function closeMenuAndInvoke\(event, callback\)/);
+  assert.match(workspaceSource, /event\.currentTarget\.closest\('details'\)/);
+  assert.match(workspaceSource, /details\.open\s*=\s*false/);
+  assert.ok(
+    [...workspaceSource.matchAll(/onClick=\{\(event\) => closeMenuAndInvoke\(event,/g)].length >= 6,
+    'each overflow action should close its owning details element before invoking its callback',
+  );
 });
 
 test('process inspector owns the available viewport without fixed chrome subtraction', () => {
