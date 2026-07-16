@@ -8,6 +8,36 @@ const trackerSource = fs.readFileSync(new URL('./RecruitingPipelineTracker.jsx',
 const workspaceCss = fs.readFileSync(new URL('./processWorkspace.css', import.meta.url), 'utf8');
 const workspaceSource = fs.readFileSync(new URL('./processWorkspace.jsx', import.meta.url), 'utf8');
 
+function parseHex(hex) {
+  assert.match(hex, /^#[0-9a-f]{6}$/i, `${hex} should be a six-digit hex color`);
+  return hex.slice(1).match(/.{2}/g).map((channel) => Number.parseInt(channel, 16) / 255);
+}
+
+function relativeLuminance(hex) {
+  const [red, green, blue] = parseHex(hex).map((channel) => (
+    channel <= 0.04045
+      ? channel / 12.92
+      : ((channel + 0.055) / 1.055) ** 2.4
+  ));
+  return (0.2126 * red) + (0.7152 * green) + (0.0722 * blue);
+}
+
+function contrastRatio(first, second) {
+  const lighter = Math.max(relativeLuminance(first), relativeLuminance(second));
+  const darker = Math.min(relativeLuminance(first), relativeLuminance(second));
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+function themeTokens(selector) {
+  const escapedSelector = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const declarations = indexCss.match(new RegExp(`${escapedSelector}\\s*\\{([\\s\\S]*?)\\}`))?.[1];
+  assert.ok(declarations, `${selector} declarations should exist`);
+  return Object.fromEntries(
+    [...declarations.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)]
+      .map(([, token, value]) => [token, value.trim()]),
+  );
+}
+
 test('light and dark themes expose the shared semantic token contract', () => {
   for (const selector of [':root', ':root[data-theme="dark"]', ':root[data-theme="light"]']) {
     assert.ok(indexCss.includes(selector), `${selector} should be defined`);
@@ -21,6 +51,52 @@ test('light and dark themes expose the shared semantic token contract', () => {
     assert.match(indexCss, new RegExp(`${token}\\s*:`), token);
   }
   assert.match(indexCss, /body\s*\{[\s\S]*background:\s*var\(--color-page\)/);
+});
+
+test('light theme uses the calm correction palette with accessible boundaries', () => {
+  const light = themeTokens(':root[data-theme="light"]');
+  const expected = {
+    '--color-page': '#eef0f2',
+    '--color-surface': '#f7f8fa',
+    '--color-surface-elevated': '#fbfcfd',
+    '--color-surface-muted': '#e9edf0',
+    '--color-surface-deep': '#e1e6ea',
+    '--color-surface-selected': '#e2ecee',
+    '--color-text': '#26303a',
+    '--color-text-secondary': '#495462',
+    '--color-text-muted': '#5f6b78',
+    '--color-text-faint': '#66717f',
+    '--color-border': '#cbd2d9',
+    '--color-border-strong': '#84909e',
+    '--color-focus': '#236f77',
+    '--color-accent': '#236f77',
+    '--color-warning': '#8a5a13',
+    '--color-button-bg': '#2f3944',
+  };
+
+  for (const [token, value] of Object.entries(expected)) {
+    assert.equal(light[token], value, `${token} should match the correction spec`);
+  }
+
+  assert.notEqual(light['--color-accent'], light['--color-warning']);
+  assert.ok(
+    contrastRatio(light['--color-text-faint'], light['--color-surface']) >= 4.5,
+    'faint text should meet 4.5:1 against the main surface',
+  );
+  assert.ok(
+    contrastRatio(light['--color-border-strong'], light['--color-surface']) >= 3,
+    'strong borders should meet 3:1 against the main surface',
+  );
+});
+
+test('dark theme keeps selection accent distinct from warning', () => {
+  const dark = themeTokens(':root[data-theme="dark"]');
+  assert.notEqual(dark['--color-accent'], dark['--color-warning']);
+  assert.equal(dark['--color-accent'], dark['--color-focus']);
+});
+
+test('body uses the shared UI font stack', () => {
+  assert.match(indexCss, /body\s*\{[\s\S]*?font-family:\s*var\(--font-ui\)\s*;/);
 });
 
 test('tracker exposes an accessible persistent theme toggle', () => {
