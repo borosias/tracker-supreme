@@ -107,4 +107,3 @@ Exact light tokens for this pass:
 7. Action form can be opened, cancelled, and reopened with the same action.
 8. Switching to Statistics, Import, or API while detail is open always exposes that view.
 9. `npm run test`, `npm run lint`, and `npm run build` pass.
-
