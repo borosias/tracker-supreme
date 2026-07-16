@@ -300,7 +300,8 @@ function DetailEvent({event, eventLabels, stageLabels, stateLabels}) {
 export function ProcessWorkspaceDetail({
   process,
   events = [],
-  initialAction = '',
+  actionId = '',
+  actionRequestId = 0,
   today,
   stageLabels = {},
   stateLabels = {},
@@ -314,7 +315,13 @@ export function ProcessWorkspaceDetail({
   onSyncCalendar,
   onRetrySync,
 }) {
-  const [activeAction, setActiveAction] = useState(initialAction);
+  const [activeActionState, setActiveActionState] = useState({actionId, requestId: actionRequestId});
+  const activeAction = activeActionState.requestId === actionRequestId
+    ? activeActionState.actionId
+    : actionId;
+  const setActiveAction = (nextActionId) => {
+    setActiveActionState({actionId: nextActionId, requestId: actionRequestId});
+  };
   const [historyExpanded, setHistoryExpanded] = useState(false);
   const detailRef = useRef(null);
   const sourceAction = getProcessSourceAction(process);

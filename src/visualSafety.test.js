@@ -289,6 +289,31 @@ test('process inspector owns the available viewport without fixed chrome subtrac
   assert.match(workspaceSource, /--process-detail-viewport-height/);
 });
 
+test('process detail replays action requests without remounting process history', () => {
+  assert.match(trackerSource, /<ProcessWorkspaceDetail\s+key=\{selected\.id\}/);
+  assert.doesNotMatch(trackerSource, /<ProcessWorkspaceDetail\s+key=\{`\$\{selected\.id\}:\$\{/);
+  assert.match(
+    workspaceSource,
+    /const activeAction =\s*activeActionState\.requestId === actionRequestId\s*\? activeActionState\.actionId\s*: actionId/,
+  );
+});
+
+test('top-level view changes clear detail state and consume narrow detail history', () => {
+  const changeView = trackerSource.slice(
+    trackerSource.indexOf('const changeView = useCallback'),
+    trackerSource.indexOf('const selected = useMemo'),
+  );
+
+  assert.match(changeView, /setSelectedId\(null\)/);
+  assert.match(changeView, /setActionRequest\(\(current\) => \(\{\.\.\.current, actionId: ''\}\)\)/);
+  assert.match(changeView, /window\.history\.replaceState\(null, '', window\.location\.href\)/);
+  assert.match(changeView, /setView\(nextView\)/);
+  assert.match(trackerSource, /<Nav view=\{view\} onChangeView=\{changeView\}\/>/);
+  assert.doesNotMatch(trackerSource, /<Nav[^>]*setView=\{/);
+  assert.match(trackerSource, /onAction=\{\(\) => changeView\('settings'\)\}/);
+  assert.match(trackerSource, /changeView\('import'\)/);
+});
+
 test('process inspector measurement follows viewport lifecycle and cleans up', () => {
   assert.match(workspaceSource, /useLayoutEffect/);
   assert.match(workspaceSource, /useRef/);
