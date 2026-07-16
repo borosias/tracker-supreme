@@ -100,6 +100,11 @@ test('dark theme keeps selection accent distinct from warning', () => {
   const dark = themeTokens(':root[data-theme="dark"]');
   assert.notEqual(dark['--color-accent'], dark['--color-warning']);
   assert.equal(dark['--color-accent'], dark['--color-focus']);
+  assert.notEqual(dark['--color-text-faint'], dark['--color-text-muted']);
+  assert.ok(
+    contrastRatio(dark['--color-text-faint'], dark['--color-surface']) >= 4.5,
+    'dark faint text should meet 4.5:1 against the main surface',
+  );
 });
 
 test('body uses the shared UI font stack', () => {
@@ -228,12 +233,11 @@ test('blocker details and process facts adapt without collapsing their content',
   assert.match(blockerCopyRule, /gap:\s*(?:0\.25rem|[3-9]px)/);
 
   const factsRule = cssDeclarations(workspaceCss, '.process-detail__facts');
-  assert.match(factsRule, /repeat\(auto-fit,\s*minmax\(min\(100%,\s*12rem\),\s*1fr\)\)/);
-  assert.match(
-    cssDeclarations(workspaceCss, '.process-detail__fact:last-child:nth-child(odd)'),
-    /grid-column:\s*1\s*\/\s*-1/,
-  );
-  assert.match(workspaceSource, /process\.salary\s*&&\s*<DetailFact[^>]*label="Salary"[^>]*value=\{process\.salary\}/);
+  assert.match(factsRule, /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  assert.doesNotMatch(workspaceCss, /\.process-detail__fact:last-child:nth-child\(odd\)/);
+  assert.match(workspaceSource, /const hasSingleOptionalFact = Boolean\(process\.location\) !== Boolean\(process\.salary\)/);
+  assert.match(workspaceSource, /process\.location\s*&&\s*<DetailFact[^>]*wide=\{hasSingleOptionalFact\}[^>]*label=/);
+  assert.match(workspaceSource, /process\.salary\s*&&\s*<DetailFact[^>]*wide=\{hasSingleOptionalFact\}[^>]*label="Salary"/);
 });
 
 test('inspector keeps one primary Edit control and closes overflow menus before actions', () => {
@@ -258,6 +262,13 @@ test('inspector keeps one primary Edit control and closes overflow menus before 
     [...workspaceSource.matchAll(/onClick=\{\(event\) => closeMenuAndInvoke\(event,/g)].length >= 6,
     'each overflow action should close its owning details element before invoking its callback',
   );
+  assert.ok(
+    [...workspaceSource.matchAll(/onToggle=\{placeActionMenu\}/g)].length >= 2,
+    'desktop row and detail overflow menus should calculate their viewport placement',
+  );
+  assert.match(popoverRule, /--process-action-menu-max-height/);
+  assert.match(workspaceCss, /\.process-action-menu\[data-placement="top"\][\s\S]*?bottom:\s*calc\(100% \+ 0\.35rem\)/);
+  assert.match(workspaceCss, /\.process-action-menu__popover--mobile\s*\{[\s\S]*?bottom:\s*calc\(100% \+ 0\.35rem\)[\s\S]*?top:\s*auto/);
 });
 
 test('process inspector owns the available viewport without fixed chrome subtraction', () => {
@@ -296,6 +307,7 @@ test('process detail replays action requests without remounting process history'
     workspaceSource,
     /const activeAction =\s*activeActionState\.requestId === actionRequestId\s*\? activeActionState\.actionId\s*: actionId/,
   );
+  assert.match(workspaceSource, /<DetailActionForm\s+key=\{`\$\{actionRequestId\}:\$\{activeAction\}`\}/);
 });
 
 test('top-level view changes clear detail state and consume narrow detail history', () => {

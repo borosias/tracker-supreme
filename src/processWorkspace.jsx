@@ -24,7 +24,10 @@ import {
   isProcessBlocked,
 } from './processBlockers.js';
 import {getProcessSourceAction} from './processSource.js';
-import {getProcessDetailViewportMetrics} from './processWorkspaceLayout.js';
+import {
+  getActionMenuPlacement,
+  getProcessDetailViewportMetrics,
+} from './processWorkspaceLayout.js';
 import {PROCESS_WORKSPACE_QUERY} from './processWorkspaceState.js';
 import './processWorkspace.css';
 
@@ -79,6 +82,15 @@ function closeMenuAndInvoke(event, callback) {
   return callback();
 }
 
+function placeActionMenu(event) {
+  const menu = event.currentTarget;
+  if (!menu.open || menu.classList.contains('process-action-menu--mobile')) return;
+  const bounds = menu.getBoundingClientRect();
+  const {placement, maxHeight} = getActionMenuPlacement(bounds.top, bounds.bottom, window.innerHeight);
+  menu.dataset.placement = placement;
+  menu.style.setProperty('--process-action-menu-max-height', `${maxHeight}px`);
+}
+
 function SourceLink({sourceAction, compact = false}) {
   if (!sourceAction) return null;
   return (
@@ -116,7 +128,7 @@ function ProcessActionRail({policy, onInvoke, onEdit, onSyncCalendar}) {
     <div className="process-action-rail" aria-label="Быстрые действия">
       <ActionButton actionId={policy.recommended} onInvoke={onInvoke} primary/>
       <ActionButton actionId={supporting} onInvoke={onInvoke} className="process-action-button--supporting"/>
-      <details className="process-action-menu">
+      <details className="process-action-menu" onToggle={placeActionMenu}>
         <summary aria-label="Ещё действия" title="Ещё действия"><MoreHorizontal size={18}/></summary>
         <div className="process-action-menu__popover">
           {overflow.map((actionId) => actionId === 'edit' || actionId === 'sync_calendar' ? null : (
@@ -333,6 +345,7 @@ export function ProcessWorkspaceDetail({
   const detailSupporting = (policy.supporting || []).filter((actionId) => !['edit', 'sync_calendar'].includes(actionId));
   const detailOverflow = policy.overflow.filter((actionId) => !['edit', 'sync_calendar'].includes(actionId));
   const mobileMenuActions = [...new Set([...detailSupporting, ...detailOverflow])];
+  const hasSingleOptionalFact = Boolean(process.location) !== Boolean(process.salary);
 
   useLayoutEffect(() => {
     const detail = detailRef.current;
@@ -414,7 +427,7 @@ export function ProcessWorkspaceDetail({
             <ActionButton actionId={policy.recommended} onInvoke={invoke} primary/>
             {detailSupporting.slice(0, 2).map((actionId) => <ActionButton key={actionId} actionId={actionId} onInvoke={invoke}/>)}
             {detailOverflow.length > 0 ? (
-              <details className="process-action-menu">
+              <details className="process-action-menu" onToggle={placeActionMenu}>
                 <summary aria-label="Ещё действия"><MoreHorizontal size={18}/></summary>
                 <div className="process-action-menu__popover process-action-menu__popover--detail">
                   {detailOverflow.map((actionId) => (
@@ -427,6 +440,7 @@ export function ProcessWorkspaceDetail({
 
         {activeAction && (
           <DetailActionForm
+            key={`${actionRequestId}:${activeAction}`}
             process={process}
             actionId={activeAction}
             today={today}
@@ -447,8 +461,8 @@ export function ProcessWorkspaceDetail({
           <DetailFact icon={Briefcase} label="Позиция" value={process.role} wide/>
           <DetailFact icon={Building2} label="Компания" value={process.companyName}/>
           <DetailFact icon={UserRound} label="Рекрутер" value={[process.recruiterName, process.recruiterTitle].filter(Boolean).join(' · ')}/>
-          {process.location && <DetailFact icon={MapPin} label="Локация" value={process.location}/>}
-          {process.salary && <DetailFact icon={Briefcase} label="Salary" value={process.salary}/>}
+          {process.location && <DetailFact icon={MapPin} wide={hasSingleOptionalFact} label="Локация" value={process.location}/>}
+          {process.salary && <DetailFact icon={Briefcase} wide={hasSingleOptionalFact} label="Salary" value={process.salary}/>}
           <DetailFact icon={Clock} label="Следующее действие" value={`${fmtDate(process.nextActionDate)} · ${nextActionLabel || 'не задано'}`} wide/>
           <DetailFact icon={AlertTriangle} label="Состояние" value={stateLabels[process.workState] || process.workState}/>
           <DetailFact icon={CalendarDays} label="Calendar" value={process.calendarEventId ? 'Синхронизирован' : 'Не синхронизирован'}/>
