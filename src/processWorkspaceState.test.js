@@ -3,10 +3,19 @@ import assert from 'node:assert/strict';
 import {
   PROCESS_HISTORY_KEY,
   PROCESS_WORKSPACE_QUERY,
+  createProcessActionRequest,
   createProcessHistoryState,
   getBackNavigationMode,
   isProcessHistoryState,
 } from './processWorkspaceState.js';
+
+test('repeated process actions receive distinct request ids', () => {
+  const first = createProcessActionRequest('add_blocker', 0);
+  const second = createProcessActionRequest('add_blocker', first.requestId);
+
+  assert.deepEqual(first, {actionId: 'add_blocker', requestId: 1});
+  assert.deepEqual(second, {actionId: 'add_blocker', requestId: 2});
+});
 
 test('creates and recognizes tracker-owned process history state', () => {
   const state = createProcessHistoryState('proc_1');

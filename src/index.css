@@ -4,6 +4,7 @@
 :root[data-theme="dark"] {
   color-scheme: dark;
   --font-display: 'Space Grotesk', system-ui, sans-serif;
+  --font-ui: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --color-page: #15181e;
   --color-surface: #1e222b;
@@ -14,13 +15,13 @@
   --color-text: #edeef0;
   --color-text-secondary: #aab0bc;
   --color-text-muted: #8b92a0;
-  --color-text-faint: #666d7a;
+  --color-text-faint: #838b99;
   --color-text-inverted: #16191f;
   --color-border-subtle: #232833;
   --color-border: #2b303b;
   --color-border-strong: #3d424d;
   --color-focus: #67c4cf;
-  --color-accent: #e8a33d;
+  --color-accent: #67c4cf;
   --color-link: #67c4cf;
   --color-success: #78c69a;
   --color-warning: #e8a33d;
@@ -46,25 +47,26 @@
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --color-page: #f6f7f9;
-  --color-surface: #ffffff;
-  --color-surface-elevated: #ffffff;
-  --color-surface-muted: #f0f2f5;
-  --color-surface-deep: #e9edf2;
-  --color-surface-selected: #e8f2f4;
-  --color-text: #171a20;
-  --color-text-secondary: #3f4754;
-  --color-text-muted: #667080;
-  --color-text-faint: #7d8694;
+  --font-ui: 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif;
+  --color-page: #eef0f2;
+  --color-surface: #f7f8fa;
+  --color-surface-elevated: #fbfcfd;
+  --color-surface-muted: #e9edf0;
+  --color-surface-deep: #e1e6ea;
+  --color-surface-selected: #e2ecee;
+  --color-text: #26303a;
+  --color-text-secondary: #495462;
+  --color-text-muted: #5f6b78;
+  --color-text-faint: #66717f;
   --color-text-inverted: #ffffff;
   --color-border-subtle: #e7eaf0;
-  --color-border: #d8dde5;
-  --color-border-strong: #b8c0cc;
-  --color-focus: #176b75;
-  --color-accent: #a85d00;
+  --color-border: #cbd2d9;
+  --color-border-strong: #84909e;
+  --color-focus: #236f77;
+  --color-accent: #236f77;
   --color-link: #176b75;
   --color-success: #2f754d;
-  --color-warning: #9a5900;
+  --color-warning: #8a5a13;
   --color-warning-border: #c89a52;
   --color-warning-surface: #fff8ea;
   --color-danger: #a13f32;
@@ -79,7 +81,7 @@
   --color-success-border: #77a889;
   --color-control-active-subtle: #303642;
   --color-control-active-subtle-text: #ffffff;
-  --color-button-bg: #171a20;
+  --color-button-bg: #2f3944;
   --color-button-text: #ffffff;
   --color-overlay: rgb(25 29 36 / 28%);
   --shadow-elevated: 0 18px 45px rgb(31 38 49 / 16%);
@@ -99,6 +101,7 @@ body {
   min-width: 320px;
   min-height: 100vh;
   min-height: 100svh;
+  font-family: var(--font-ui);
   background: var(--color-page);
   color: var(--color-text);
 }

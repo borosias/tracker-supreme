@@ -70,6 +70,7 @@ import {buildProcessActionCommand} from './processActionPolicy.js';
 import {ProcessListItem, ProcessWorkspaceDetail} from './processWorkspace.jsx';
 import {
     PROCESS_WORKSPACE_QUERY,
+    createProcessActionRequest,
     createProcessHistoryState,
     getBackNavigationMode,
 } from './processWorkspaceState.js';
@@ -445,7 +446,7 @@ export default function RecruitingPipelineTracker() {
     const [events, setEvents] = useState([]);
     const [draft, setDraft] = useState(null);
     const [selectedId, setSelectedId] = useState(null);
-    const [selectedAction, setSelectedAction] = useState('');
+    const [actionRequest, setActionRequest] = useState({actionId: '', requestId: 0});
     const [isWideWorkspace, setIsWideWorkspace] = useState(
         () => window.matchMedia(PROCESS_WORKSPACE_QUERY).matches,
     );
@@ -494,7 +495,7 @@ export default function RecruitingPipelineTracker() {
 
     const closeProcess = useCallback(() => {
         setSelectedId(null);
-        setSelectedAction('');
+        setActionRequest((current) => ({...current, actionId: ''}));
         restoreListScroll();
     }, [restoreListScroll]);
 
@@ -502,7 +503,7 @@ export default function RecruitingPipelineTracker() {
         const handlePopState = () => {
             if (!selectedIdRef.current) return;
             setSelectedId(null);
-            setSelectedAction('');
+            setActionRequest((current) => ({...current, actionId: ''}));
             restoreListScroll();
         };
         window.addEventListener('popstate', handlePopState);
@@ -515,7 +516,7 @@ export default function RecruitingPipelineTracker() {
         if (!isWideWorkspace && selectedIdRef.current !== processId) {
             window.history.pushState(createProcessHistoryState(processId), '');
         }
-        setSelectedAction(actionId);
+        setActionRequest((current) => createProcessActionRequest(actionId, current.requestId));
         setSelectedId(processId);
     }, [isWideWorkspace]);
 
@@ -527,6 +528,15 @@ export default function RecruitingPipelineTracker() {
         closeProcess();
     }, [closeProcess, isWideWorkspace]);
 
+    const changeView = useCallback((nextView) => {
+        if (!isWideWorkspace && getBackNavigationMode(window.history.state, selectedIdRef.current) === 'history') {
+            window.history.replaceState(null, '', window.location.href);
+        }
+        setSelectedId(null);
+        setActionRequest((current) => ({...current, actionId: ''}));
+        setView(nextView);
+    }, [isWideWorkspace]);
+
     const selected = useMemo(
         () => processes.find((process) => process.id === selectedId) || null,
         [processes, selectedId]
@@ -535,7 +545,7 @@ export default function RecruitingPipelineTracker() {
     useEffect(() => {
         if (selectedId && loaded && !selected) {
             setSelectedId(null);
-            setSelectedAction('');
+            setActionRequest((current) => ({...current, actionId: ''}));
         }
     }, [loaded, selected, selectedId]);
 
@@ -780,7 +790,7 @@ export default function RecruitingPipelineTracker() {
                     fieldWarnings: data.fieldWarnings || {},
                 },
             });
-            setView('today');
+            changeView('today');
             showToast('Черновик импорта готов');
         } catch (error) {
             const fallback = cleanProcess({
@@ -892,7 +902,7 @@ export default function RecruitingPipelineTracker() {
                     title="Нужен Apps Script Web App URL"
                     text="Google Sheet будет базой данных. Добавь URL в настройках, после деплоя backend скрипта."
                     actionLabel="Открыть настройки"
-                    onAction={() => setView('settings')}
+                    onAction={() => changeView('settings')}
                 />
             )}
 
@@ -906,7 +916,7 @@ export default function RecruitingPipelineTracker() {
                 />
             )}
 
-            <Nav view={view} setView={setView}/>
+            <Nav view={view} onChangeView={changeView}/>
 
             <div className="process-workspace" data-detail-open={selected ? 'true' : undefined}>
                 <main className="process-workspace__list app-main px-4 pb-28 sm:px-6">
@@ -973,7 +983,7 @@ export default function RecruitingPipelineTracker() {
                                     url: diagnostic.sourceUrl || '',
                                     rawText: '',
                                 }));
-                                setView('import');
+                                changeView('import');
                             }}
                         />
                     )}
@@ -981,10 +991,11 @@ export default function RecruitingPipelineTracker() {
 
                 {selected && (
                     <ProcessWorkspaceDetail
-                        key={`${selected.id}:${selectedAction}`}
+                        key={selected.id}
                         process={selected}
                         events={eventsByProcess.get(selected.id) || []}
-                        initialAction={selectedAction}
+                        actionId={actionRequest.actionId}
+                        actionRequestId={actionRequest.requestId}
                         today={todayISO()}
                         stageLabels={HIRING_STAGE_LABELS}
                         stateLabels={WORK_STATE_LABELS}
@@ -1075,7 +1086,7 @@ function Header({stats, loading, onReload, theme, onToggleTheme}) {
     );
 }
 
-function Nav({view, setView}) {
+function Nav({view, onChangeView}) {
     const items = [
         ['today', 'Дела', Clock],
         ['funnel', 'Воронка', Briefcase],
@@ -1088,7 +1099,7 @@ function Nav({view, setView}) {
             {items.map(([key, label, Icon]) => (
                 <button
                     key={key}
-                    onClick={() => setView(key)}
+                    onClick={() => onChangeView(key)}
                     className="flex items-center gap-1.5 px-3 py-2 font-mono text-xs"
                     style={{
                         color: view === key ? 'var(--color-text-inverted)' : 'var(--color-text-muted)',
