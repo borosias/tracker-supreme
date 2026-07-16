@@ -89,6 +89,7 @@
 **Files:**
 - Modify: `src/RecruitingPipelineTracker.jsx`
 - Modify: `src/processWorkspace.jsx`
+- Modify: `src/processWorkspaceState.js`
 - Modify: `src/processWorkspaceState.test.js`
 - Modify: `src/visualSafety.test.js`
 
@@ -114,4 +115,3 @@
 - [ ] Wait for the deployment and verify the cloud flow at `1440x900`, `1886x1017`, `1024x768`, and `390x844` in light and dark themes.
 - [ ] Record computed detail geometry, font sizes/families, horizontal overflow, console warnings/errors, and interaction proof for open/back, same-action reopen, and top-level navigation.
 - [ ] If QA is clean, finalize the browser tabs and report the merged PR and production evidence.
-
