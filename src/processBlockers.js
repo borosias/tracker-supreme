@@ -110,10 +110,15 @@ export const validateStateAction = ({ action, reason, note, reviewDate = '' }) =
 };
 
 export const suggestNextAction = (process) => {
-  if (['connection_pending', 'messaging_unavailable', 'contact_missing'].includes(process?.blockerReason)) {
-    return 'Написать рекрутеру';
+  if ([
+    'connection_pending',
+    'messaging_unavailable',
+    'contact_missing',
+    'application_unavailable',
+    'platform_restriction',
+  ].includes(process?.blockerReason)) {
+    return 'Проверить доступ и выбрать следующий шаг';
   }
-  if (process?.blockerReason === 'application_unavailable') return 'Отправить отклик';
   return 'Продолжить процесс';
 };
 

@@ -4,7 +4,6 @@ import {
     Activity,
     BarChart3,
     Briefcase,
-    Building2,
     CalendarDays,
     Check,
     ChevronDown,
@@ -13,13 +12,10 @@ import {
     CircleCheck,
     Clock,
     Copy,
-    DollarSign,
-    ExternalLink,
     FileText,
     Inbox,
     Link,
     Loader2,
-    MapPin,
     MessageCircle,
     Moon,
     Plus,
@@ -41,11 +37,8 @@ import {
     normalizeDiagnostic,
 } from './importDiagnostics.js';
 import {
-    BLOCKER_REASONS,
     LOST_REASONS,
     PAUSE_REASONS,
-    buildResolveBlockerPatch,
-    buildResumePatch,
     getBlockerReasonOptions,
     isProcessBlocked,
     partitionTodayItems,
@@ -72,6 +65,13 @@ import {
     upsertProcessInList,
 } from './optimisticSave.js';
 import {applyTheme, getNextTheme} from './theme.js';
+import {buildProcessActionCommand} from './processActionPolicy.js';
+import {ProcessListItem, ProcessWorkspaceDetail} from './processWorkspace.jsx';
+import {
+    PROCESS_WORKSPACE_QUERY,
+    createProcessHistoryState,
+    getBackNavigationMode,
+} from './processWorkspaceState.js';
 import './tracker.css';
 
 const HIRING_STAGES = {
@@ -148,6 +148,16 @@ const NEXT_ACTION_TYPES = {
     decision: 'Принять решение',
     none: 'Нет действия',
 };
+
+const HIRING_STAGE_LABELS = Object.fromEntries(
+    Object.entries(HIRING_STAGES).map(([key, item]) => [key, item.label]),
+);
+const WORK_STATE_LABELS = Object.fromEntries(
+    Object.entries(WORK_STATES).map(([key, item]) => [key, item.label]),
+);
+const EVENT_LABELS = Object.fromEntries(
+    Object.entries(EVENT_TYPES).map(([key, item]) => [key, item.label]),
+);
 
 const CONFIG_KEY = 'recruiting-pipeline-config-v1';
 const STAGE_PREVIEW_LIMIT = 3;
@@ -433,6 +443,10 @@ export default function RecruitingPipelineTracker() {
     const [events, setEvents] = useState([]);
     const [draft, setDraft] = useState(null);
     const [selectedId, setSelectedId] = useState(null);
+    const [selectedAction, setSelectedAction] = useState('');
+    const [isWideWorkspace, setIsWideWorkspace] = useState(
+        () => window.matchMedia(PROCESS_WORKSPACE_QUERY).matches,
+    );
     const [toast, setToast] = useState('');
     const [theme, setTheme] = useState(
         () => document.documentElement.getAttribute('data-theme') || 'dark',
@@ -449,6 +463,8 @@ export default function RecruitingPipelineTracker() {
     const configRef = useRef(config);
     const pendingWritesRef = useRef(pendingWrites);
     const flushInFlightRef = useRef(false);
+    const selectedIdRef = useRef(selectedId);
+    const listScrollTopRef = useRef(0);
 
     useEffect(() => {
         configRef.current = config;
@@ -458,10 +474,68 @@ export default function RecruitingPipelineTracker() {
         pendingWritesRef.current = pendingWrites;
     }, [pendingWrites]);
 
+    useEffect(() => {
+        selectedIdRef.current = selectedId;
+    }, [selectedId]);
+
+    useEffect(() => {
+        const query = window.matchMedia(PROCESS_WORKSPACE_QUERY);
+        const handleChange = (event) => setIsWideWorkspace(event.matches);
+        setIsWideWorkspace(query.matches);
+        query.addEventListener('change', handleChange);
+        return () => query.removeEventListener('change', handleChange);
+    }, []);
+
+    const restoreListScroll = useCallback(() => {
+        window.requestAnimationFrame(() => window.scrollTo({top: listScrollTopRef.current, behavior: 'auto'}));
+    }, []);
+
+    const closeProcess = useCallback(() => {
+        setSelectedId(null);
+        setSelectedAction('');
+        restoreListScroll();
+    }, [restoreListScroll]);
+
+    useEffect(() => {
+        const handlePopState = () => {
+            if (!selectedIdRef.current) return;
+            setSelectedId(null);
+            setSelectedAction('');
+            restoreListScroll();
+        };
+        window.addEventListener('popstate', handlePopState);
+        return () => window.removeEventListener('popstate', handlePopState);
+    }, [restoreListScroll]);
+
+    const openProcess = useCallback((processId, actionId = '') => {
+        if (!processId) return;
+        listScrollTopRef.current = window.scrollY;
+        if (!isWideWorkspace && selectedIdRef.current !== processId) {
+            window.history.pushState(createProcessHistoryState(processId), '');
+        }
+        setSelectedAction(actionId);
+        setSelectedId(processId);
+    }, [isWideWorkspace]);
+
+    const backFromProcess = useCallback(() => {
+        if (!isWideWorkspace && getBackNavigationMode(window.history.state, selectedIdRef.current) === 'history') {
+            window.history.back();
+            return;
+        }
+        closeProcess();
+    }, [closeProcess, isWideWorkspace]);
+
     const selected = useMemo(
         () => processes.find((process) => process.id === selectedId) || null,
         [processes, selectedId]
     );
+
+    useEffect(() => {
+        if (selectedId && loaded && !selected) {
+            setSelectedId(null);
+            setSelectedAction('');
+        }
+    }, [loaded, selected, selectedId]);
 
     const eventsByProcess = useMemo(() => {
         const map = new Map();
@@ -606,7 +680,6 @@ export default function RecruitingPipelineTracker() {
             setProcesses((prev) => upsertProcessInList(prev, cleaned));
             if (normalizedEvent) setEvents((prev) => upsertEventInList(prev, normalizedEvent));
             setDraft(null);
-            setSelectedId(cleaned.id);
             enqueueSaveProcess({
                 process: cleaned,
                 event: normalizedEvent,
@@ -657,6 +730,26 @@ export default function RecruitingPipelineTracker() {
         });
         const event = createEvent(process, type, note, patch);
         return await persistProcess(nextProcess, event, options);
+    };
+
+    const runProcessAction = async (process, actionId, payload = {}) => {
+        const command = buildProcessActionCommand({
+            process,
+            actionId,
+            payload,
+            today: todayISO(),
+        });
+        if (!command.ok) return command;
+        const savedProcess = await appendEvent(
+            process,
+            command.eventType,
+            command.note,
+            command.patch,
+            command.options,
+        );
+        return savedProcess
+            ? {ok: true, process: savedProcess}
+            : {ok: false, errors: {save: 'Не удалось сохранить действие.'}};
     };
 
     const importSource = async () => {
@@ -766,6 +859,11 @@ export default function RecruitingPipelineTracker() {
         showToast('Retrying Google Sheet sync...');
     }, [showToast]);
 
+    const retryProcessSync = useCallback((processId) => {
+        const failed = pendingWritesRef.current.find((mutation) => mutation.process?.id === processId && mutation.lastError);
+        if (failed) retryPendingSync(failed.id);
+    }, [retryPendingSync]);
+
     if (!loaded) {
         return (
             <Shell>
@@ -800,65 +898,100 @@ export default function RecruitingPipelineTracker() {
 
             <Nav view={view} setView={setView}/>
 
-            <main className="app-main px-4 pb-28 sm:px-6">
-                {view === 'today' && (
-                    <TodayView
-                        items={todayItems}
-                        blockedItems={blockedItems}
-                        processes={processes}
-                        eventsByProcess={eventsByProcess}
-                        onOpen={setSelectedId}
-                        onAdd={() => setDraft(emptyProcess())}
-                        getSyncStatus={getSyncStatus}
-                    />
-                )}
-                {view === 'funnel' && (
-                    <FunnelView
-                        processes={processes}
-                        eventsByProcess={eventsByProcess}
-                        onOpen={setSelectedId}
-                        onAdd={() => setDraft(emptyProcess())}
-                        getSyncStatus={getSyncStatus}
-                    />
-                )}
-                {view === 'stats' && (
-                    <StatsView
-                        processes={processes}
-                        events={events}
-                        eventsByProcess={eventsByProcess}
-                        todayItems={todayItems}
-                        onOpen={setSelectedId}
-                        onAdd={() => setDraft(emptyProcess())}
-                        getSyncStatus={getSyncStatus}
-                    />
-                )}
-                {view === 'import' && (
-                    <ImportView
-                        state={importState}
-                        setState={setImportState}
-                        onImport={importSource}
-                        disabled={!config.apiUrl}
-                    />
-                )}
-                {view === 'settings' && (
-                    <SettingsView
-                        config={config}
-                        onSave={saveConfig}
-                        loading={loading}
-                        onRetry={(diagnostic) => {
-                            setImportState((current) => ({
-                                ...current,
-                                sourceType: diagnostic.sourceType || 'linkedin',
-                                url: diagnostic.sourceUrl || '',
-                                rawText: '',
-                            }));
-                            setView('import');
-                        }}
-                    />
-                )}
-            </main>
+            <div className="process-workspace" data-detail-open={selected ? 'true' : undefined}>
+                <main className="process-workspace__list app-main px-4 pb-28 sm:px-6">
+                    {view === 'today' && (
+                        <TodayView
+                            items={todayItems}
+                            blockedItems={blockedItems}
+                            processes={processes}
+                            eventsByProcess={eventsByProcess}
+                            selectedId={selectedId}
+                            today={todayISO()}
+                            onOpen={openProcess}
+                            onAction={runProcessAction}
+                            onEdit={setDraft}
+                            onSyncCalendar={syncCalendar}
+                            onRetrySync={retryProcessSync}
+                            onAdd={() => setDraft(emptyProcess())}
+                            getSyncStatus={getSyncStatus}
+                        />
+                    )}
+                    {view === 'funnel' && (
+                        <FunnelView
+                            processes={processes}
+                            eventsByProcess={eventsByProcess}
+                            selectedId={selectedId}
+                            today={todayISO()}
+                            onOpen={openProcess}
+                            onAction={runProcessAction}
+                            onEdit={setDraft}
+                            onSyncCalendar={syncCalendar}
+                            onRetrySync={retryProcessSync}
+                            onAdd={() => setDraft(emptyProcess())}
+                            getSyncStatus={getSyncStatus}
+                        />
+                    )}
+                    {view === 'stats' && (
+                        <StatsView
+                            processes={processes}
+                            events={events}
+                            eventsByProcess={eventsByProcess}
+                            todayItems={todayItems}
+                            onOpen={openProcess}
+                            onAdd={() => setDraft(emptyProcess())}
+                            getSyncStatus={getSyncStatus}
+                        />
+                    )}
+                    {view === 'import' && (
+                        <ImportView
+                            state={importState}
+                            setState={setImportState}
+                            onImport={importSource}
+                            disabled={!config.apiUrl}
+                        />
+                    )}
+                    {view === 'settings' && (
+                        <SettingsView
+                            config={config}
+                            onSave={saveConfig}
+                            loading={loading}
+                            onRetry={(diagnostic) => {
+                                setImportState((current) => ({
+                                    ...current,
+                                    sourceType: diagnostic.sourceType || 'linkedin',
+                                    url: diagnostic.sourceUrl || '',
+                                    rawText: '',
+                                }));
+                                setView('import');
+                            }}
+                        />
+                    )}
+                </main>
 
-            {view !== 'settings' && (
+                {selected && (
+                    <ProcessWorkspaceDetail
+                        key={`${selected.id}:${selectedAction}`}
+                        process={selected}
+                        events={eventsByProcess.get(selected.id) || []}
+                        initialAction={selectedAction}
+                        today={todayISO()}
+                        stageLabels={HIRING_STAGE_LABELS}
+                        stateLabels={WORK_STATE_LABELS}
+                        eventLabels={EVENT_LABELS}
+                        nextActionLabel={selected.nextActionNote || NEXT_ACTION_TYPES[selected.nextActionType]}
+                        syncStatus={getSyncStatus(selected.id)}
+                        calendarSyncing={Boolean(calendarSyncing[selected.id])}
+                        onBack={backFromProcess}
+                        onEdit={setDraft}
+                        onAction={runProcessAction}
+                        onSyncCalendar={syncCalendar}
+                        onRetrySync={() => retryProcessSync(selected.id)}
+                    />
+                )}
+            </div>
+
+            {view !== 'settings' && !selected && (
                 <button
                     onClick={() => setDraft(emptyProcess())}
                     className="fab fixed bottom-5 right-5 flex items-center justify-center shadow-lg"
@@ -867,27 +1000,6 @@ export default function RecruitingPipelineTracker() {
                 >
                     <Plus size={23}/>
                 </button>
-            )}
-
-            {selected && (
-                <ProcessDrawer
-                    process={selected}
-                    events={eventsByProcess.get(selected.id) || []}
-                    saving={saving}
-                    onClose={() => setSelectedId(null)}
-                    onEdit={() => {
-                        setDraft(selected);
-                        setSelectedId(null);
-                    }}
-                    onEvent={appendEvent}
-                    onSyncCalendar={syncCalendar}
-                    syncStatus={getSyncStatus(selected.id)}
-                    onRetrySync={() => {
-                        const failed = failedPendingWrites.find((mutation) => mutation.process?.id === selected.id);
-                        if (failed) retryPendingSync(failed.id);
-                    }}
-                    calendarSyncing={Boolean(calendarSyncing[selected.id])}
-                />
             )}
 
             {draft && (
@@ -1007,7 +1119,21 @@ function Notice({tone, title, text, actionLabel, onAction}) {
     );
 }
 
-function TodayView({items, blockedItems, processes, eventsByProcess, onOpen, onAdd, getSyncStatus}) {
+function TodayView({
+                       items,
+                       blockedItems,
+                       processes,
+                       eventsByProcess,
+                       selectedId,
+                       today,
+                       onOpen,
+                       onAction,
+                       onEdit,
+                       onSyncCalendar,
+                       onRetrySync,
+                       onAdd,
+                       getSyncStatus,
+                   }) {
     const riskItems = processes
         .filter((process) => process.workState === 'paused' || process.workState === 'lost')
         .slice(0, 5);
@@ -1032,7 +1158,23 @@ function TodayView({items, blockedItems, processes, eventsByProcess, onOpen, onA
             ) : (
                 <div className="blocker-list">
                     {blockedItems.map((process) => (
-                        <BlockerRow key={process.id} process={process} onOpen={onOpen} syncStatus={getSyncStatus(process.id)}/>
+                        <ProcessListItem
+                            key={process.id}
+                            process={process}
+                            lastEvent={(eventsByProcess.get(process.id) || [])[0]}
+                            selected={selectedId === process.id}
+                            syncStatus={getSyncStatus(process.id)}
+                            variant="blocker"
+                            stageLabel={HIRING_STAGES[process.hiringStage]?.short || process.hiringStage}
+                            stateLabel={WORK_STATES[process.workState]?.label || process.workState}
+                            nextActionLabel={process.nextActionNote || NEXT_ACTION_TYPES[process.nextActionType]}
+                            today={today}
+                            onOpen={onOpen}
+                            onAction={onAction}
+                            onEdit={onEdit}
+                            onSyncCalendar={onSyncCalendar}
+                            onRetrySync={() => onRetrySync(process.id)}
+                        />
                     ))}
                 </div>
             )}
@@ -1043,12 +1185,22 @@ function TodayView({items, blockedItems, processes, eventsByProcess, onOpen, onA
             ) : (
                 <div>
                     {items.map((process) => (
-                        <ProcessRow
+                        <ProcessListItem
                             key={process.id}
                             process={process}
                             lastEvent={(eventsByProcess.get(process.id) || [])[0]}
+                            selected={selectedId === process.id}
                             onOpen={onOpen}
                             syncStatus={getSyncStatus(process.id)}
+                            variant="due"
+                            stageLabel={HIRING_STAGES[process.hiringStage]?.short || process.hiringStage}
+                            stateLabel={WORK_STATES[process.workState]?.label || process.workState}
+                            nextActionLabel={process.nextActionNote || NEXT_ACTION_TYPES[process.nextActionType]}
+                            today={today}
+                            onAction={onAction}
+                            onEdit={onEdit}
+                            onSyncCalendar={onSyncCalendar}
+                            onRetrySync={() => onRetrySync(process.id)}
                         />
                     ))}
                 </div>
@@ -1059,14 +1211,48 @@ function TodayView({items, blockedItems, processes, eventsByProcess, onOpen, onA
                 <InlineEmpty text="Нет процессов на паузе или в отвале."/>
             ) : (
                 riskItems.map((process) => (
-                    <ProcessRow
+                    <ProcessListItem
                         key={process.id}
                         process={process}
                         lastEvent={(eventsByProcess.get(process.id) || [])[0]}
+                        selected={selectedId === process.id}
                         onOpen={onOpen}
                         syncStatus={getSyncStatus(process.id)}
+                        variant="risk"
+                        stageLabel={HIRING_STAGES[process.hiringStage]?.short || process.hiringStage}
+                        stateLabel={WORK_STATES[process.workState]?.label || process.workState}
+                        nextActionLabel={process.nextActionNote || NEXT_ACTION_TYPES[process.nextActionType]}
+                        today={today}
+                        onAction={onAction}
+                        onEdit={onEdit}
+                        onSyncCalendar={onSyncCalendar}
+                        onRetrySync={() => onRetrySync(process.id)}
                     />
                 ))
+            )}
+        </div>
+    );
+}
+
+function ProcessIdentity({process}) {
+    const stage = HIRING_STAGES[process.hiringStage] || HIRING_STAGES.application;
+    return (
+        <div className="process-identity min-w-0">
+            <div className="flex items-center gap-2">
+                <span aria-hidden="true" style={{width: 7, height: 7, background: stage.color, display: 'inline-block', flexShrink: 0}}/>
+                <span className="truncate font-mono text-sm">
+                    {process.title || process.role || process.companyName || 'Без названия'}
+                </span>
+            </div>
+            <div className="process-identity-context mt-0.5 pl-4 font-mono text-xs" style={{color: 'var(--color-text-muted)'}}>
+                <span>{process.companyName || 'Компания не указана'}</span>
+                <span aria-hidden="true">·</span>
+                <span>{stage.short}</span>
+            </div>
+            {process.recruiterName && (
+                <div className="process-identity-recruiter mt-1 pl-4 font-mono text-xs">
+                    <UserRound size={12}/><span>{process.recruiterName}</span>
+                </div>
             )}
         </div>
     );
@@ -1377,7 +1563,19 @@ function StatsBarRow({label, count, max, color, meta, tone = 'default'}) {
     );
 }
 
-function FunnelView({processes, eventsByProcess, onOpen, onAdd, getSyncStatus}) {
+function FunnelView({
+                        processes,
+                        eventsByProcess,
+                        selectedId,
+                        today,
+                        onOpen,
+                        onAction,
+                        onEdit,
+                        onSyncCalendar,
+                        onRetrySync,
+                        onAdd,
+                        getSyncStatus,
+                    }) {
     const [activeGroup, setActiveGroup] = useState('working');
     const [hoveredStageId, setHoveredStageId] = useState(null);
     const [pinnedStageId, setPinnedStageId] = useState(null);
@@ -1523,7 +1721,13 @@ function FunnelView({processes, eventsByProcess, onOpen, onAdd, getSyncStatus}) 
                             isOpen={isOpen}
                             isPinned={isPinned}
                             eventsByProcess={eventsByProcess}
+                            selectedId={selectedId}
+                            today={today}
                             onOpen={onOpen}
+                            onAction={onAction}
+                            onEdit={onEdit}
+                            onSyncCalendar={onSyncCalendar}
+                            onRetrySync={onRetrySync}
                             getSyncStatus={getSyncStatus}
                             onHoverStart={startHoverOpen}
                             onHoverCancel={cancelHoverClose}
@@ -1578,7 +1782,13 @@ function StageFolder({
                          isOpen,
                          isPinned,
                          eventsByProcess,
+                         selectedId,
+                         today,
                          onOpen,
+                         onAction,
+                         onEdit,
+                         onSyncCalendar,
+                         onRetrySync,
                          getSyncStatus,
                          onHoverStart,
                          onHoverCancel,
@@ -1638,11 +1848,21 @@ function StageFolder({
                             {previewItems.map((process, index) => (
                                 <div key={process.id} className="stage-folder-preview-item"
                                      style={{'--stack-index': index}}>
-                                    <ProcessCard
+                                    <ProcessListItem
                                         process={process}
                                         lastEvent={(eventsByProcess.get(process.id) || [])[0]}
+                                        selected={selectedId === process.id}
                                         onOpen={onOpen}
                                         syncStatus={getSyncStatus(process.id)}
+                                        variant="funnel"
+                                        stageLabel={HIRING_STAGES[process.hiringStage]?.short || process.hiringStage}
+                                        stateLabel={WORK_STATES[process.workState]?.label || process.workState}
+                                        nextActionLabel={process.nextActionNote || NEXT_ACTION_TYPES[process.nextActionType]}
+                                        today={today}
+                                        onAction={onAction}
+                                        onEdit={onEdit}
+                                        onSyncCalendar={onSyncCalendar}
+                                        onRetrySync={() => onRetrySync(process.id)}
                                     />
                                 </div>
                             ))}
@@ -1682,12 +1902,22 @@ function StageFolder({
                             ) : (
                                 <div className="stage-folder-list scroll-thin" style={{overscrollBehavior: 'contain'}}>
                                     {visibleExpandedItems.map((process) => (
-                                        <ProcessCard
+                                        <ProcessListItem
                                             key={process.id}
                                             process={process}
                                             lastEvent={(eventsByProcess.get(process.id) || [])[0]}
+                                            selected={selectedId === process.id}
                                             onOpen={onOpen}
                                             syncStatus={getSyncStatus(process.id)}
+                                            variant="funnel"
+                                            stageLabel={HIRING_STAGES[process.hiringStage]?.short || process.hiringStage}
+                                            stateLabel={WORK_STATES[process.workState]?.label || process.workState}
+                                            nextActionLabel={process.nextActionNote || NEXT_ACTION_TYPES[process.nextActionType]}
+                                            today={today}
+                                            onAction={onAction}
+                                            onEdit={onEdit}
+                                            onSyncCalendar={onSyncCalendar}
+                                            onRetrySync={() => onRetrySync(process.id)}
                                         />
                                     ))}
                                     {remainingCount > 0 && (
@@ -2017,598 +2247,6 @@ function DiagnosticCard({diagnostic, expanded, onToggle, onRetry}) {
     );
 }
 
-function ProcessRow({process, lastEvent, onOpen, syncStatus = 'synced'}) {
-    const actionDate = normalizeDateOnly(process.nextActionDate);
-    const overdue = actionDate && actionDate < todayISO();
-    return (
-        <button
-            onClick={() => onOpen(process.id)}
-            className="process-row w-full py-3 text-left"
-            style={{borderBottom: '1px solid var(--color-border)'}}
-        >
-            <div className="process-row-head flex items-center justify-between gap-3">
-                <ProcessIdentity process={process}/>
-                <div className="process-date flex-shrink-0 text-right font-mono text-xs"
-                     style={{color: overdue ? 'var(--color-danger)' : 'var(--color-text-muted)'}}>
-                    <SyncBadge status={syncStatus} compact/>
-                    {fmtDate(process.nextActionDate)}
-                    <div>{NEXT_ACTION_TYPES[process.nextActionType] || 'Действие'}</div>
-                </div>
-            </div>
-            {lastEvent && (
-                <div className="mt-1 truncate pl-4 font-mono text-xs" style={{color: 'var(--color-text-faint)'}}>
-                    {EVENT_TYPES[lastEvent.type]?.label || lastEvent.type}: {lastEvent.note || 'без заметки'}
-                </div>
-            )}
-        </button>
-    );
-}
-
-function BlockerRow({process, onOpen, syncStatus = 'synced'}) {
-    const reviewDate = normalizeDateOnly(process.blockerReviewDate);
-    const overdue = reviewDate && reviewDate < todayISO();
-    return (
-        <button
-            onClick={() => onOpen(process.id)}
-            className="blocker-row w-full p-3 text-left"
-            style={{border: '1px solid var(--color-warning-border)', background: 'var(--color-surface)'}}
-        >
-            <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                    <ProcessIdentity process={process}/>
-                    <div className="mt-2 flex items-center gap-2 pl-4 font-mono text-xs" style={{color: 'var(--color-warning)'}}>
-                        <AlertTriangle size={13}/>
-                        <span>{BLOCKER_REASONS[process.blockerReason] || process.blockerReason}</span>
-                    </div>
-                    {process.blockerNote && <p className="mt-1 truncate pl-4 font-mono text-xs"
-                                               style={{color: 'var(--color-text-muted)'}}>{process.blockerNote}</p>}
-                </div>
-                <div className="flex-shrink-0 text-right font-mono text-xs"
-                     style={{color: overdue ? 'var(--color-danger)' : 'var(--color-text-muted)'}}>
-                    <SyncBadge status={syncStatus} compact/>
-                    <div>{reviewDate ? fmtDate(reviewDate) : 'Без даты'}</div>
-                    <div>{overdue ? 'проверить' : 'контроль'}</div>
-                </div>
-            </div>
-        </button>
-    );
-}
-
-function ProcessCard({process, lastEvent, onOpen, syncStatus = 'synced'}) {
-    const vacancyRole = getVacancyRole(process);
-    const hasVacancyMeta = vacancyRole || process.salary || process.location;
-
-    return (
-        <button
-            onClick={() => onOpen(process.id)}
-            className="process-card mb-2 w-full p-3 text-left"
-            style={{background: 'var(--color-surface)', border: '1px solid var(--color-border)', borderRadius: 6}}
-        >
-            <div className="process-card-head flex items-start justify-between gap-3">
-                <ProcessIdentity process={process}/>
-                <div className="process-card-pills flex flex-wrap justify-end gap-1.5">
-                    <SyncBadge status={syncStatus}/>
-                    {isProcessBlocked(process) && <BlockerBadge process={process}/>}
-                    <StatePill state={process.workState}/>
-                </div>
-            </div>
-            {hasVacancyMeta && (
-                <div className="process-vacancy-meta font-mono text-xs">
-                    {vacancyRole && (
-                        <span className="process-vacancy-meta-item process-vacancy-role">
-              <Briefcase size={12}/>
-                            {vacancyRole}
-            </span>
-                    )}
-                    {process.salary && (
-                        <span className="process-vacancy-meta-item process-vacancy-salary">
-              <DollarSign size={12}/>
-                            {process.salary}
-            </span>
-                    )}
-                    {process.location && (
-                        <span className="process-vacancy-meta-item">
-              <MapPin size={12}/>
-                            {process.location}
-            </span>
-                    )}
-                </div>
-            )}
-            <div className="process-meta-row mt-3 flex items-center justify-between gap-3 font-mono text-xs"
-                 style={{color: 'var(--color-text-muted)'}}>
-                <span
-                    className="process-card-note">{process.nextActionNote || NEXT_ACTION_TYPES[process.nextActionType] || 'Нет действия'}</span>
-                <span className="process-date">{fmtDate(process.nextActionDate)}</span>
-            </div>
-            {(process.statusReason || lastEvent) && (
-                <div className="mt-2 truncate font-mono text-xs"
-                     style={{color: process.workState === 'lost' ? 'var(--color-danger)' : 'var(--color-text-faint)'}}>
-                    {process.statusReason ? STATUS_REASONS[process.statusReason] : lastEvent?.note}
-                </div>
-            )}
-        </button>
-    );
-}
-
-function BlockerBadge({process, compact = false}) {
-    return (
-        <span className="blocker-badge inline-flex flex-shrink-0 items-center gap-1 px-2 py-1 font-mono text-xs"
-              title={process.blockerNote || ''}>
-      <AlertTriangle size={12}/>
-            {compact ? 'Блокер' : BLOCKER_REASONS[process.blockerReason] || 'Блокер'}
-    </span>
-    );
-}
-
-function SyncBadge({status, compact = false}) {
-    if (!status || status === 'synced') return null;
-    const failed = status === 'failed';
-    return (
-        <span
-            className="inline-flex flex-shrink-0 items-center gap-1 px-2 py-1 font-mono text-xs"
-            style={{
-                border: `1px solid ${failed ? 'var(--color-danger)' : 'var(--color-warning)'}`,
-                color: failed ? 'var(--color-danger)' : 'var(--color-warning)',
-                borderRadius: 999,
-                background: failed ? 'rgba(197, 107, 93, 0.08)' : 'rgba(232, 163, 61, 0.08)',
-            }}
-            title={failed ? 'Google Sheet sync failed' : 'Syncing to Google Sheet'}
-        >
-            {failed ? <CircleAlert size={12}/> : <RefreshCw size={12}/>}
-            {compact ? (failed ? 'fail' : 'sync') : failed ? 'Sync failed' : 'Syncing'}
-        </span>
-    );
-}
-
-function ProcessIdentity({process}) {
-    const stage = HIRING_STAGES[process.hiringStage] || HIRING_STAGES.application;
-    return (
-        <div className="process-identity min-w-0">
-            <div className="flex items-center gap-2">
-                <span style={{width: 7, height: 7, background: stage.color, display: 'inline-block', flexShrink: 0}}/>
-                <span
-                    className="truncate font-mono text-sm">{process.title || process.role || process.companyName || 'Без названия'}</span>
-            </div>
-            <div className="process-identity-context mt-0.5 pl-4 font-mono text-xs" style={{color: 'var(--color-text-muted)'}}>
-                <span>{process.companyName || 'Компания не указана'}</span>
-                <span aria-hidden="true">·</span>
-                <span>{stage.short}</span>
-            </div>
-            {process.recruiterName && (
-                <div className="process-identity-recruiter mt-1 pl-4 font-mono text-xs">
-                    <UserRound size={12}/>
-                    <span>{process.recruiterName}</span>
-                </div>
-            )}
-        </div>
-    );
-}
-
-function getVacancyRole(process) {
-    const role = textValue(process.role).trim();
-    const recruiterTitle = textValue(process.recruiterTitle).trim();
-    return role && role.toLocaleLowerCase() !== recruiterTitle.toLocaleLowerCase() ? role : '';
-}
-
-function StatePill({state}) {
-    const item = WORK_STATES[state] || WORK_STATES.active;
-    return (
-        <span className="state-pill flex-shrink-0 px-2 py-1 font-mono text-xs"
-              style={{color: item.color, border: `1px solid ${item.color}`}}>
-      {item.label}
-    </span>
-    );
-}
-
-function ProcessDrawer({
-                           process,
-                           events,
-                           saving,
-                           onClose,
-                           onEdit,
-                           onEvent,
-                           onSyncCalendar,
-                           syncStatus = 'synced',
-                           onRetrySync,
-                           calendarSyncing = false,
-                       }) {
-    const [eventDraft, setEventDraft] = useState({note: ''});
-    const [stateAction, setStateAction] = useState('');
-    const [stateDraft, setStateDraft] = useState({reason: '', note: '', reviewDate: addDays(todayISO(), 7)});
-    const [stateErrors, setStateErrors] = useState({});
-    const vacancyRole = getVacancyRole(process);
-
-    useEffect(() => {
-        const handleKeyDown = (event) => {
-            if (event.key === 'Escape') onClose();
-        };
-        window.addEventListener('keydown', handleKeyDown);
-        return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [onClose]);
-
-    const quick = async (type) => {
-        let savedProcess;
-        if (type === 'message_sent') {
-            savedProcess = await onEvent(process, type, eventDraft.note || 'Отправлено сообщение / follow-up', {
-                workState: 'waiting',
-                nextActionDate: addDays(todayISO(), 3),
-                nextActionType: 'follow_up',
-                nextActionNote: 'Проверить, ответил ли рекрутер',
-            }, {calendarAfterSave: true});
-        } else if (type === 'reply_received') {
-            savedProcess = await onEvent(process, type, eventDraft.note || 'Получен ответ', {workState: 'active'});
-        } else if (type === 'interview_scheduled') {
-            savedProcess = await onEvent(process, type, eventDraft.note || 'Назначено интервью', {
-                workState: 'active',
-                nextActionType: 'interview',
-                nextActionDate: process.nextActionDate || todayISO(),
-                nextActionNote: process.nextActionNote || 'Подготовиться к интервью',
-            }, {calendarAfterSave: true});
-        } else if (type === 'offer_received') {
-            savedProcess = await onEvent(process, type, eventDraft.note || 'Получен оффер', {
-                hiringStage: 'offer',
-                workState: 'offer_received',
-                nextActionType: 'decision',
-                nextActionDate: addDays(todayISO(), 2),
-                nextActionNote: 'Принять решение по офферу',
-            }, {calendarAfterSave: true});
-        } else if (type === 'offer_accept') {
-            savedProcess = await onEvent(process, 'offer_decided', eventDraft.note || 'Оффер принят', {
-                hiringStage: 'offer',
-                workState: 'offer_accepted',
-                nextActionType: 'none',
-                nextActionNote: 'Оффер принят',
-            });
-        } else if (type === 'offer_decline') {
-            savedProcess = await onEvent(process, 'offer_decided', eventDraft.note || 'Оффер отклонён', {
-                hiringStage: 'offer',
-                workState: 'offer_declined',
-                nextActionType: 'none',
-                nextActionNote: 'Оффер отклонён',
-            });
-        } else {
-            savedProcess = await onEvent(process, type, eventDraft.note || EVENT_TYPES[type]?.label || type);
-        }
-        void savedProcess;
-        setEventDraft({note: ''});
-    };
-
-    const quickActions =
-        process.hiringStage === 'offer' || process.workState === 'offer_received'
-            ? [
-                ['message_sent', EVENT_TYPES.message_sent.label],
-                ['reply_received', EVENT_TYPES.reply_received.label],
-                ['offer_accept', 'Оффер принят'],
-                ['offer_decline', 'Оффер отклонён'],
-            ]
-            : [
-                ['message_sent', EVENT_TYPES.message_sent.label],
-                ['reply_received', EVENT_TYPES.reply_received.label],
-                ['interview_scheduled', EVENT_TYPES.interview_scheduled.label],
-                ['offer_received', EVENT_TYPES.offer_received.label],
-            ];
-
-    const openStateAction = (action) => {
-        setStateAction(action);
-        setStateDraft({reason: '', note: '', reviewDate: addDays(todayISO(), 7)});
-        setStateErrors({});
-    };
-
-    const submitStateAction = async () => {
-        if (['blocker', 'pause', 'lost'].includes(stateAction)) {
-            const errors = validateStateAction({action: stateAction, ...stateDraft});
-            setStateErrors(errors);
-            if (Object.keys(errors).length) return;
-        }
-
-        let savedProcess = null;
-        if (stateAction === 'blocker') {
-            savedProcess = await onEvent(process, 'blocker_added', stateDraft.note || BLOCKER_REASONS[stateDraft.reason], {
-                blockerReason: stateDraft.reason,
-                blockerNote: stateDraft.note,
-                blockedAt: new Date().toISOString(),
-                blockerReviewDate: stateDraft.reviewDate,
-            });
-        } else if (stateAction === 'resolve_blocker') {
-            savedProcess = await onEvent(process, 'blocker_resolved', stateDraft.note || 'Блокер снят', {
-                ...buildResolveBlockerPatch(process, todayISO()),
-                eventBlockerReason: process.blockerReason,
-            });
-        } else if (stateAction === 'pause') {
-            savedProcess = await onEvent(process, 'paused', stateDraft.note || PAUSE_REASONS[stateDraft.reason], {
-                workState: 'paused',
-                statusReason: stateDraft.reason,
-                statusNote: stateDraft.note,
-            });
-        } else if (stateAction === 'lost') {
-            savedProcess = await onEvent(process, 'lost', stateDraft.note || LOST_REASONS[stateDraft.reason], {
-                workState: 'lost',
-                statusReason: stateDraft.reason,
-                statusNote: stateDraft.note,
-                eventBlockerReason: process.blockerReason,
-                blockerReason: '',
-                blockerNote: '',
-                blockedAt: '',
-                blockerReviewDate: '',
-            });
-        } else if (stateAction === 'resume' || stateAction === 'reopen') {
-            savedProcess = await onEvent(process, 'resumed', stateDraft.note || (stateAction === 'reopen' ? 'Процесс открыт снова' : 'Процесс возобновлён'), buildResumePatch(todayISO()));
-        }
-        if (savedProcess) {
-            setStateAction('');
-            setStateErrors({});
-        }
-    };
-
-    const stateReasonOptions = stateAction === 'blocker'
-        ? getBlockerReasonOptions(process.sourceType)
-        : Object.entries(stateAction === 'pause' ? PAUSE_REASONS : LOST_REASONS).map(([key, label]) => ({key, label}));
-
-    return (
-        <div className="drawer-backdrop fixed inset-0 flex justify-end"
-             style={{zIndex: 60, background: 'rgba(0,0,0,0.55)'}}>
-            <aside className="drawer-panel scroll-thin h-full w-full  max-w-2xl overflow-y-auto p-5"
-                   style={{background: 'var(--color-surface-muted)', overscrollBehavior: 'contain', borderLeft: '1px solid var(--color-border)'}}>
-                <div className="flex items-start justify-between gap-4">
-                    <div>
-                        <h2 className="font-display text-xl font-semibold">{process.title || process.companyName || 'Hiring process'}</h2>
-                        <p className="font-mono mt-1 text-xs" style={{color: 'var(--color-text-muted)'}}>
-                            {process.companyName || 'Компания не указана'} · {HIRING_STAGES[process.hiringStage]?.label}
-                        </p>
-                    </div>
-                    <button onClick={onClose} title="Закрыть">
-                        <X size={20} style={{color: 'var(--color-text-muted)'}}/>
-                    </button>
-                </div>
-
-                <div className="drawer-info-grid mt-4 grid gap-2 sm:grid-cols-2">
-                    <InfoLine icon={Briefcase} label="Вакансия / позиция" value={vacancyRole || 'Не указана'} wide/>
-                    <InfoLine icon={Building2} label="Компания / клиент" value={process.companyName || 'Не указана'}/>
-                    <InfoLine
-                        icon={UserRound}
-                        label="Рекрутер"
-                        value={process.recruiterName || 'Не указан'}
-                        secondary={process.recruiterTitle}
-                    />
-                    {process.salary && <InfoLine icon={DollarSign} label="Компенсация" value={process.salary} accent/>}
-                    {process.location && <InfoLine icon={MapPin} label="Локация" value={process.location}/>}
-                    <InfoLine icon={Clock} label="Следующее действие"
-                              value={`${fmtDate(process.nextActionDate)} · ${process.nextActionNote || NEXT_ACTION_TYPES[process.nextActionType]}`}
-                              wide/>
-                    <InfoLine icon={AlertTriangle} label="Состояние"
-                              value={WORK_STATES[process.workState]?.label || process.workState}/>
-                    <InfoLine icon={CalendarDays} label="Calendar"
-                              value={process.calendarEventId ? 'Синхронизирован' : 'Не синхронизирован'}/>
-                </div>
-
-                {process.sourceRawText && (
-                    <section className="vacancy-details mt-4">
-                        <div className="vacancy-details-head">
-                            <FileText size={14}/>
-                            <span>Описание / исходный текст вакансии</span>
-                        </div>
-                        <div
-                            className="vacancy-details-text scroll-thin font-mono text-xs">{process.sourceRawText}</div>
-                    </section>
-                )}
-
-                {process.sourceUrl && (
-                    <a
-                        href={process.sourceUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="mt-3 flex items-center gap-2 font-mono text-xs"
-                        style={{color: 'var(--color-link)'}}
-                    >
-                        <ExternalLink size={14}/>
-                        {SOURCE_TYPES[process.sourceType] || process.sourceType}: {process.sourceUrl}
-                    </a>
-                )}
-
-                {syncStatus !== 'synced' && (
-                    <div className="mt-4 flex flex-wrap items-center gap-2 font-mono text-xs"
-                         style={{color: syncStatus === 'failed' ? 'var(--color-danger)' : 'var(--color-warning)'}}>
-                        <SyncBadge status={syncStatus}/>
-                        <span>
-                            {syncStatus === 'failed'
-                                ? 'Local changes are safe here, but Google Sheet sync failed.'
-                                : 'Local changes are syncing to Google Sheet.'}
-                        </span>
-                        {syncStatus === 'failed' && (
-                            <button type="button" onClick={onRetrySync} className="px-2 py-1 font-mono text-xs"
-                                    style={secondaryButtonStyle}>
-                                Retry sync
-                            </button>
-                        )}
-                    </div>
-                )}
-
-                <div className="mt-5 flex flex-wrap gap-2">
-                    <button onClick={onEdit} className="px-3 py-2 font-mono text-xs" style={secondaryButtonStyle}>
-                        Редактировать
-                    </button>
-                    <button onClick={() => onSyncCalendar(process)} disabled={calendarSyncing}
-                            className="px-3 py-2 font-mono text-xs" style={secondaryButtonStyle}>
-            <span className="inline-flex items-center gap-1">
-              <CalendarDays size={14}/> {calendarSyncing ? 'Syncing Calendar...' : process.calendarEventId ? 'Update Calendar' : 'Sync Calendar'}
-            </span>
-                    </button>
-                </div>
-
-                {isProcessBlocked(process) && (
-                    <section className="active-blocker mt-5 p-3" aria-label="Активный блокер">
-                        <div className="flex flex-wrap items-start justify-between gap-3">
-                            <div>
-                                <div className="flex items-center gap-2 font-display text-sm font-semibold"
-                                     style={{color: 'var(--color-warning)'}}><AlertTriangle size={15}/>Активный блокер
-                                </div>
-                                <p className="mt-2 font-mono text-sm">{BLOCKER_REASONS[process.blockerReason] || process.blockerReason}</p>
-                                {process.blockerNote && <p className="mt-1 font-mono text-xs"
-                                                           style={{color: 'var(--color-text-secondary)'}}>{process.blockerNote}</p>}
-                                <p className="mt-2 font-mono text-xs"
-                                   style={{color: 'var(--color-text-faint)'}}>Проверить: {process.blockerReviewDate ? fmtDate(process.blockerReviewDate) : 'дата не задана'}</p>
-                            </div>
-                            <button type="button" onClick={() => openStateAction('resolve_blocker')}
-                                    className="px-3 py-2 font-mono text-xs" style={secondaryButtonStyle}>Снять блокер
-                            </button>
-                        </div>
-                    </section>
-                )}
-
-                <div className="mt-5 p-3" style={{background: 'var(--color-page)', border: '1px solid var(--color-border)'}}>
-                    <div className="font-display text-sm font-semibold">Коммуникация</div>
-                    <p className="mt-1 font-mono text-xs" style={{color: 'var(--color-text-faint)'}}>Фиксирует уже случившееся действие
-                        и автоматически назначает следующий шаг.</p>
-                    <Field label="Заметка">
-                        <input
-                            value={eventDraft.note}
-                            onChange={(event) => setEventDraft({note: event.target.value})}
-                            placeholder="например: отправил follow-up в LinkedIn"
-                            className="w-full p-2 font-mono text-sm"
-                            style={inputStyle}
-                        />
-                    </Field>
-                    <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
-                        {quickActions.map(([type, label]) => (
-                            <button
-                                key={type}
-                                onClick={() => quick(type)}
-                                disabled={saving}
-                                className="py-2 font-mono text-xs"
-                                style={secondaryButtonStyle}
-                            >
-                                {label}
-                            </button>
-                        ))}
-                    </div>
-                </div>
-
-                <div className="mt-3 p-3" style={{background: 'var(--color-page)', border: '1px solid var(--color-border)'}}>
-                    <div className="font-display text-sm font-semibold">Состояние процесса</div>
-                    <p className="mt-1 font-mono text-xs" style={{color: 'var(--color-text-faint)'}}>Блокер не меняет этап; пауза
-                        откладывает работу; завершение закрывает текущую возможность.</p>
-                    <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
-                        {!isProcessBlocked(process) && !['lost', 'offer_accepted', 'offer_declined'].includes(process.workState) &&
-                            <button type="button" onClick={() => openStateAction('blocker')}
-                                    className="py-2 font-mono text-xs" style={secondaryButtonStyle}>Добавить
-                                блокер</button>}
-                        {process.workState === 'paused' ?
-                            <button type="button" onClick={() => openStateAction('resume')}
-                                    className="py-2 font-mono text-xs"
-                                    style={secondaryButtonStyle}>Возобновить</button> : process.workState !== 'lost' &&
-                            <button type="button" onClick={() => openStateAction('pause')}
-                                    className="py-2 font-mono text-xs" style={secondaryButtonStyle}>Поставить на
-                                паузу</button>}
-                        {process.workState === 'lost' ? <button type="button" onClick={() => openStateAction('reopen')}
-                                                                className="py-2 font-mono text-xs"
-                                                                style={secondaryButtonStyle}>Открыть снова</button> :
-                            <button type="button" onClick={() => openStateAction('lost')}
-                                    className="py-2 font-mono text-xs" style={secondaryButtonStyle}>Завершить
-                                процесс</button>}
-                    </div>
-
-                    {stateAction && (
-                        <StateActionForm
-                            action={stateAction}
-                            draft={stateDraft}
-                            setDraft={setStateDraft}
-                            errors={stateErrors}
-                            reasonOptions={stateReasonOptions}
-                            saving={saving}
-                            onCancel={() => {
-                                setStateAction('');
-                                setStateErrors({});
-                            }}
-                            onSubmit={submitStateAction}
-                        />
-                    )}
-                </div>
-
-                <div className="mt-5">
-                    <SectionTitle title="История событий" count={events.length} color="var(--color-link)"/>
-                    {events.length === 0 ? (
-                        <InlineEmpty text="Пока нет событий."/>
-                    ) : (
-                        <div className="event-timeline" aria-label="История событий">
-                            {events.map((event) => (
-                                <EventItem key={event.id} event={event}/>
-                            ))}
-                        </div>
-                    )}
-                </div>
-            </aside>
-        </div>
-    );
-}
-
-function StateActionForm({action, draft, setDraft, errors, reasonOptions, saving, onCancel, onSubmit}) {
-    const requiresReason = ['blocker', 'pause', 'lost'].includes(action);
-    const labels = {
-        blocker: ['Новый блокер', 'Поставить блокер'],
-        resolve_blocker: ['Снять блокер', 'Снять блокер'],
-        pause: ['Пауза', 'Поставить на паузу'],
-        lost: ['Завершение процесса', 'Завершить процесс'],
-        resume: ['Возобновление', 'Возобновить'],
-        reopen: ['Повторное открытие', 'Открыть снова'],
-    };
-    const [title, submitLabel] = labels[action] || [action, 'Сохранить'];
-    const set = (key, value) => setDraft((current) => ({...current, [key]: value}));
-
-    return (
-        <div className="state-action-form mt-3 p-3">
-            <div className="font-display text-sm font-semibold">{title}</div>
-            {action === 'blocker' &&
-                <p className="mt-1 font-mono text-xs" style={{color: 'var(--color-text-muted)'}}>Этап и текущее состояние не изменятся.
-                    Процесс появится в отдельном списке блокеров.</p>}
-            {requiresReason && (
-                <label className="mt-3 block" htmlFor={`state-reason-${action}`}>
-                    <span className="font-mono text-xs" style={{color: 'var(--color-text-muted)'}}>Причина *</span>
-                    <select id={`state-reason-${action}`} value={draft.reason}
-                            onChange={(event) => set('reason', event.target.value)}
-                            aria-invalid={Boolean(errors.reason)}
-                            aria-describedby={errors.reason ? `state-reason-error-${action}` : undefined}
-                            className="mt-1 w-full p-2 font-mono text-sm" style={inputStyle}>
-                        <option value="">Выберите причину</option>
-                        {reasonOptions.map(({key, label}) => <option key={key} value={key}>{label}</option>)}
-                    </select>
-                    {errors.reason && <span id={`state-reason-error-${action}`} className="mt-1 block font-mono text-xs"
-                                            style={{color: 'var(--color-danger-soft)'}}>{errors.reason}</span>}
-                </label>
-            )}
-            <label className="mt-3 block" htmlFor={`state-note-${action}`}>
-                <span className="font-mono text-xs"
-                      style={{color: 'var(--color-text-muted)'}}>{action === 'resolve_blocker' ? 'Что изменилось' : 'Комментарий'}{draft.reason === 'other' ? ' *' : ''}</span>
-                <textarea id={`state-note-${action}`} value={draft.note}
-                          onChange={(event) => set('note', event.target.value)} rows={3}
-                          aria-invalid={Boolean(errors.note)}
-                          aria-describedby={errors.note ? `state-note-error-${action}` : undefined}
-                          placeholder={action === 'blocker' ? 'Что именно мешает и что проверить позже' : 'Контекст для истории процесса'}
-                          className="mt-1 w-full p-2 font-mono text-sm" style={inputStyle}/>
-                {errors.note && <span id={`state-note-error-${action}`} className="mt-1 block font-mono text-xs"
-                                      style={{color: 'var(--color-danger-soft)'}}>{errors.note}</span>}
-            </label>
-            {action === 'blocker' && (
-                <label className="mt-3 block" htmlFor="blocker-review-date">
-                    <span className="font-mono text-xs" style={{color: 'var(--color-text-muted)'}}>Вернуть в внимание</span>
-                    <input id="blocker-review-date" type="date" value={draft.reviewDate}
-                           onChange={(event) => set('reviewDate', event.target.value)}
-                           aria-invalid={Boolean(errors.reviewDate)} className="mt-1 w-full p-2 font-mono text-sm"
-                           style={inputStyle}/>
-                    {errors.reviewDate && <span className="mt-1 block font-mono text-xs"
-                                                style={{color: 'var(--color-danger-soft)'}}>{errors.reviewDate}</span>}
-                </label>
-            )}
-            <div className="mt-3 flex flex-wrap gap-2" role="status" aria-live="polite">
-                <button type="button" onClick={onSubmit} disabled={saving} className="px-3 py-2 font-mono text-xs"
-                        style={primaryButtonStyle}>{saving ? 'Сохраняю…' : submitLabel}</button>
-                <button type="button" onClick={onCancel} disabled={saving} className="px-3 py-2 font-mono text-xs"
-                        style={secondaryButtonStyle}>Отмена
-                </button>
-            </div>
-        </div>
-    );
-}
-
 function ProcessForm({draft, setDraft, saving, onClose, onSave}) {
     const set = (key, value) => setDraft((current) => ({...current, [key]: value}));
 
@@ -2808,59 +2446,6 @@ function ProcessForm({draft, setDraft, saving, onClose, onSave}) {
                     </button>
                 </div>
             </div>
-        </div>
-    );
-}
-
-function EventItem({event}) {
-    const Icon = EVENT_TYPES[event.type]?.icon || FileText;
-    const state = WORK_STATES[event.workState];
-    const stage = HIRING_STAGES[event.hiringStage];
-    const accentColor = event.blockerReason
-        ? 'var(--color-warning)'
-        : event.statusReason
-            ? STATUS_REASON_COLORS[event.statusReason] || STATUS_REASON_COLORS.other
-            : state?.color || stage?.color || 'var(--color-link)';
-
-    return (
-        <div className="event-timeline-item" style={{'--event-color': accentColor}}>
-            <div className="event-timeline-rail" aria-hidden="true">
-                <span/>
-            </div>
-            <div className="event-timeline-node" aria-hidden="true">
-                <Icon size={15}/>
-            </div>
-            <article className="event-timeline-card">
-                <div className="event-timeline-head">
-                    <div className="min-w-0">
-                        <h3 className="event-timeline-title font-mono text-sm">{EVENT_TYPES[event.type]?.label || event.type}</h3>
-                        <div className="event-timeline-meta font-mono text-xs">
-                            {fmtDateTime(event.occurredAt)} · {stage?.short || event.hiringStage}
-                        </div>
-                    </div>
-                    {state && <span className="event-timeline-state font-mono text-xs">{state.label}</span>}
-                </div>
-
-                {event.note && <p className="event-timeline-note font-mono text-xs">{event.note}</p>}
-                {event.blockerReason &&
-                    <p className="event-timeline-reason font-mono text-xs">{BLOCKER_REASONS[event.blockerReason] || event.blockerReason}</p>}
-                {event.statusReason &&
-                    <p className="event-timeline-reason font-mono text-xs">{STATUS_REASONS[event.statusReason]}</p>}
-            </article>
-        </div>
-    );
-}
-
-function InfoLine({icon: Icon, label, value, secondary = '', wide = false, accent = false}) {
-    return (
-        <div className={`info-line p-3${wide ? ' info-line-wide' : ''}${accent ? ' info-line-accent' : ''}`}
-             style={{background: 'var(--color-page)', border: '1px solid var(--color-border)'}}>
-            <div className="flex items-center gap-2 font-mono text-xs" style={{color: 'var(--color-text-muted)'}}>
-                <Icon size={14}/>
-                {label}
-            </div>
-            <div className="info-line-value mt-1 font-mono text-sm">{value}</div>
-            {secondary && <div className="info-line-secondary mt-1 font-mono text-xs">{secondary}</div>}
         </div>
     );
 }

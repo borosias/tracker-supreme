@@ -3,6 +3,8 @@
 :root,
 :root[data-theme="dark"] {
   color-scheme: dark;
+  --font-display: 'Space Grotesk', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   --color-page: #15181e;
   --color-surface: #1e222b;
   --color-surface-elevated: #242a34;

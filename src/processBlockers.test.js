@@ -8,6 +8,7 @@ import {
   isProcessBlocked,
   partitionTodayItems,
   sortBlockedProcesses,
+  suggestNextAction,
   validateStateAction,
 } from './processBlockers.js';
 
@@ -59,7 +60,19 @@ test('requires explicit reasons and a note for other', () => {
   assert.deepEqual(validateStateAction({ action: 'blocker', reason: 'connection_pending', note: '', reviewDate: '2026-06-29' }), {});
 });
 
-test('resolving a LinkedIn connection blocker schedules outreach today', () => {
+test('contact blockers resolve to a safe review action instead of impossible outreach', () => {
+  for (const blockerReason of [
+    'connection_pending',
+    'messaging_unavailable',
+    'contact_missing',
+    'application_unavailable',
+    'platform_restriction',
+  ]) {
+    assert.equal(suggestNextAction({blockerReason}), 'Проверить доступ и выбрать следующий шаг');
+  }
+});
+
+test('resolving a LinkedIn connection blocker schedules a safe review today', () => {
   assert.deepEqual(
     buildResolveBlockerPatch({ sourceType: 'linkedin', blockerReason: 'connection_pending' }, '2026-06-22'),
     {
@@ -70,7 +83,7 @@ test('resolving a LinkedIn connection blocker schedules outreach today', () => {
       workState: 'action_required',
       nextActionDate: '2026-06-22',
       nextActionType: 'follow_up',
-      nextActionNote: 'Написать рекрутеру',
+      nextActionNote: 'Проверить доступ и выбрать следующий шаг',
     },
   );
 });
