@@ -195,6 +195,14 @@ test('process inspector measurement follows viewport lifecycle and cleans up', (
   assert.match(workspaceSource, /removeProperty\('--process-detail-viewport-height'\)/);
 });
 
+test('wide process inspector header keeps title and edit action in visible columns', () => {
+  const wideHeaderRule = workspaceCss.match(
+    /@media\s*\(min-width:\s*1100px\)[\s\S]*?\.process-detail__header\s*\{([\s\S]*?)\}/,
+  )?.[1] || '';
+
+  assert.match(wideHeaderRule, /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+auto/);
+});
+
 test('mobile process detail has safe touch targets and a safe-area action bar', () => {
   assert.match(workspaceCss, /min-height:\s*44px/);
   assert.match(workspaceCss, /env\(safe-area-inset-bottom\)/);

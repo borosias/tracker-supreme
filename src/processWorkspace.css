@@ -619,6 +619,10 @@
     display: none;
   }
 
+  .process-detail__header {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
   .process-detail__mobile-actions {
     display: none;
   }
