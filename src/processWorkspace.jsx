@@ -158,7 +158,7 @@ export function ProcessListItem({
 
   return (
     <article
-      className={`process-list-item process-list-item--${variant}${selected ? ' process-list-item--selected' : ''}`}
+      className={`process-list-item process-list-item--${variant}${isProcessBlocked(process) ? ' process-list-item--blocker' : ''}${selected ? ' process-list-item--selected' : ''}`}
       data-sync-status={syncStatus}
     >
       <button

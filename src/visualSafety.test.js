@@ -190,6 +190,11 @@ test('dense process workspace keeps ordinary copy readable and reserves mono for
 test('selected process rows expose their state without losing the blocker rail', () => {
   assert.match(workspaceSource, /aria-current=\{selected \? 'true' : undefined\}/);
   assert.match(workspaceSource, /selected\s*&&\s*<span className="process-list-item__selected-marker">Открыт<\/span>/);
+  assert.match(
+    workspaceSource,
+    /process-list-item--\$\{variant\}\$\{isProcessBlocked\(process\) \? ' process-list-item--blocker' : ''\}\$\{selected/,
+    'blocked rows should receive the warning-rail class independently of their list variant',
+  );
 
   const selectedRule = cssDeclarations(workspaceCss, '.process-list-item--selected');
   assert.match(selectedRule, /border-color:\s*var\(--color-accent\)/);
