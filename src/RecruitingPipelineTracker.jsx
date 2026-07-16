@@ -65,6 +65,7 @@ import {
     upsertProcessInList,
 } from './optimisticSave.js';
 import {applyTheme, getNextTheme} from './theme.js';
+import {updateImportInput} from './sourceImport.js';
 import {buildProcessActionCommand} from './processActionPolicy.js';
 import {ProcessListItem, ProcessWorkspaceDetail} from './processWorkspace.jsx';
 import {
@@ -160,6 +161,7 @@ const EVENT_LABELS = Object.fromEntries(
 );
 
 const CONFIG_KEY = 'recruiting-pipeline-config-v1';
+const CONFIDENCE_LABELS = {high: 'высокая', medium: 'средняя', low: 'низкая'};
 const STAGE_PREVIEW_LIMIT = 3;
 const WORK_STATE_FILTER_ORDER = [
     'action_required',
@@ -769,7 +771,15 @@ export default function RecruitingPipelineTracker() {
                 diagnostic: data.diagnosticSummary ? normalizeDiagnostic(data.diagnosticSummary) : null,
                 warnings: data.warnings || [],
             }));
-            setDraft({...processDraft, pendingEvent: data.eventDraft || null});
+            // Review-only import metadata is intentionally excluded by the cleanProcess whitelist before persistence.
+            setDraft({
+                ...processDraft,
+                pendingEvent: data.eventDraft || null,
+                importMeta: {
+                    confidence: data.confidence || 'low',
+                    fieldWarnings: data.fieldWarnings || {},
+                },
+            });
             setView('today');
             showToast('Черновик импорта готов');
         } catch (error) {
@@ -1941,7 +1951,9 @@ function StageFolder({
 }
 
 function ImportView({state, setState, onImport, disabled}) {
-    const set = (key, value) => setState((current) => ({...current, [key]: value}));
+    const set = (key, value) => setState((current) =>
+        key === 'sourceType' ? {...current, sourceType: value} : updateImportInput(current, key, value)
+    );
     return (
         <div className="pt-4">
             <div className="max-w-2xl p-4" style={{background: 'var(--color-surface)', border: '1px solid var(--color-border)'}}>
@@ -1950,8 +1962,8 @@ function ImportView({state, setState, onImport, disabled}) {
                     <h2 className="font-display text-lg font-semibold">Импорт источника</h2>
                 </div>
                 <p className="font-mono mt-1 text-xs" style={{color: 'var(--color-text-muted)'}}>
-                    LinkedIn уходит в Apps Script + Apify. Djinni разбирается из URL или вставленного текста без
-                    логин-скрейпинга.
+                    Для Djinni достаточно URL, но вставленный текст вакансии или переписки даст более точные поля.
+                    Страница не скрапится. LinkedIn по-прежнему обрабатывается через Apps Script.
                 </p>
 
                 <label className="mt-4 block font-mono text-xs" style={{color: 'var(--color-text-muted)'}}>
@@ -2248,7 +2260,14 @@ function DiagnosticCard({diagnostic, expanded, onToggle, onRetry}) {
 }
 
 function ProcessForm({draft, setDraft, saving, onClose, onSave}) {
-    const set = (key, value) => setDraft((current) => ({...current, [key]: value}));
+    const fieldWarnings = draft.importMeta?.fieldWarnings || {};
+    const set = (key, value) => setDraft((current) => {
+        const next = {...current, [key]: value};
+        if (!current.importMeta?.fieldWarnings?.[key]) return next;
+        const nextWarnings = {...current.importMeta.fieldWarnings};
+        delete nextWarnings[key];
+        return {...next, importMeta: {...current.importMeta, fieldWarnings: nextWarnings}};
+    });
 
     useEffect(() => {
         const handleKeyDown = (event) => {
@@ -2270,27 +2289,37 @@ function ProcessForm({draft, setDraft, saving, onClose, onSave}) {
                     </button>
                 </div>
 
+                {draft.importMeta && (
+                    <div className="import-confidence" data-confidence={draft.importMeta.confidence}>
+                        <AlertTriangle size={15}/>
+                        <span>
+                            Точность импорта: {CONFIDENCE_LABELS[draft.importMeta.confidence] || 'низкая'}.
+                            Проверь отмеченные поля.
+                        </span>
+                    </div>
+                )}
+
                 <div className="mt-4 grid gap-3 sm:grid-cols-2">
-                    <Field label="Название процесса">
+                    <Field label="Название процесса" warning={fieldWarnings.title}>
                         <input value={draft.title} onChange={(event) => set('title', event.target.value)}
                                placeholder="Frontend Engineer — Fintech client" className="w-full p-2 font-mono text-sm"
                                style={inputStyle}/>
                     </Field>
-                    <Field label="Компания / клиент">
+                    <Field label="Компания / клиент" warning={fieldWarnings.companyName}>
                         <input value={draft.companyName} onChange={(event) => set('companyName', event.target.value)}
                                placeholder="Company name" className="w-full p-2 font-mono text-sm" style={inputStyle}/>
                     </Field>
-                    <Field label="Вакансия / позиция">
+                    <Field label="Вакансия / позиция" warning={fieldWarnings.role}>
                         <input value={draft.role} onChange={(event) => set('role', event.target.value)}
                                placeholder={DEFAULT_TARGET_ROLE} className="w-full p-2 font-mono text-sm"
                                style={inputStyle}/>
                     </Field>
-                    <Field label="Рекрутер">
+                    <Field label="Рекрутер" warning={fieldWarnings.recruiterName}>
                         <input value={draft.recruiterName}
                                onChange={(event) => set('recruiterName', event.target.value)} placeholder="Name Surname"
                                className="w-full p-2 font-mono text-sm" style={inputStyle}/>
                     </Field>
-                    <Field label="Должность рекрутера">
+                    <Field label="Должность рекрутера" warning={fieldWarnings.recruiterTitle}>
                         <input value={draft.recruiterTitle}
                                onChange={(event) => set('recruiterTitle', event.target.value)}
                                placeholder="Recruitment Specialist" className="w-full p-2 font-mono text-sm"
@@ -2308,12 +2337,12 @@ function ProcessForm({draft, setDraft, saving, onClose, onSave}) {
                                placeholder="name@company.com" className="w-full p-2 font-mono text-sm"
                                style={inputStyle}/>
                     </Field>
-                    <Field label="Локация">
+                    <Field label="Локация" warning={fieldWarnings.location}>
                         <input value={draft.location} onChange={(event) => set('location', event.target.value)}
                                placeholder="Remote / EU / Kyiv" className="w-full p-2 font-mono text-sm"
                                style={inputStyle}/>
                     </Field>
-                    <Field label="Компенсация">
+                    <Field label="Компенсация" warning={fieldWarnings.salary}>
                         <input value={draft.salary} onChange={(event) => set('salary', event.target.value)}
                                placeholder="$5000/mo, B2B, gross..." className="w-full p-2 font-mono text-sm"
                                style={inputStyle}/>
@@ -2450,13 +2479,14 @@ function ProcessForm({draft, setDraft, saving, onClose, onSave}) {
     );
 }
 
-function Field({label, children}) {
+function Field({label, warning, children}) {
     return (
         <label className="mt-3 block">
-      <span className="font-mono text-xs" style={{color: 'var(--color-text-muted)'}}>
+      <span className="field-label font-mono text-xs" style={{color: 'var(--color-text-muted)'}}>
         {label}
       </span>
             <div className="mt-1">{children}</div>
+            {warning && <span className="field-warning mt-1 block font-mono text-xs" role="status">{warning}</span>}
         </label>
     );
 }

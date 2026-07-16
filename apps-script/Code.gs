@@ -517,6 +517,7 @@ function importSource_(payload) {
   const startedAt = new Date().toISOString();
   const diagnostic = createDiagnostic_(makeId_('diag'), sourceType, url, startedAt);
   const warnings = [];
+  let fieldWarnings = {};
   let processDraft;
   let confidence = 'low';
   let provider = 'parser';
@@ -553,13 +554,18 @@ function importSource_(payload) {
     message = result.message || 'LinkedIn импорт обработан';
   } else if (sourceType === 'djinni') {
     const parseStartedAt = Date.now();
-    processDraft = parseDjinni_(url, rawText);
-    confidence = rawText ? 'medium' : 'low';
+    const result = parseDjinniSource_(url, rawText);
+    processDraft = result.processDraft;
+    confidence = result.confidence;
+    warnings.push.apply(warnings, result.warnings);
+    fieldWarnings = result.fieldWarnings;
     provider = 'parser';
     reasonCode = 'SUCCESS_DJINNI';
-    message = 'Djinni обработан локальным парсером';
+    message = 'Djinni обработан paste-first парсером';
     addDiagnosticStage_(diagnostic, 'parse_source', 'success', reasonCode, message, Date.now() - parseStartedAt, {
       hasRawText: Boolean(rawText),
+      confidence: confidence,
+      fields: result.extractedFields,
     });
   } else {
     const parseStartedAt = Date.now();
@@ -630,6 +636,7 @@ function importSource_(payload) {
     eventDraft: eventDraft,
     confidence: confidence,
     warnings: warnings,
+    fieldWarnings: fieldWarnings,
     diagnosticSummary: diagnosticFromRow_(diagnosticToRow_(diagnostic)),
   };
 }
@@ -1227,13 +1234,18 @@ function textValue_(value) {
   return '';
 }
 
-function cleanLinkedinText_(value) {
-  const text = textValue_(value).trim();
-  const normalized = text.toLowerCase().replace(/\s+/g, ' ');
+function cleanImportedText_(value) {
+  const text = textValue_(value).trim().replace(/\s+/g, ' ');
+  const normalized = text.toLowerCase();
   const compact = normalized.replace(/\s+/g, '');
-  if (/^\*+$/.test(compact)) return '';
-  if (/^(?:n\/a|n\.a\.|not available|unavailable|null|undefined|unknown|-+)$/.test(normalized)) return '';
+  if (!text || /^\*+$/.test(compact)) return '';
+  if (/^(?:n\/a|n\.a\.|not available|unavailable|null|undefined|unknown|неизвестно|невідомо|-+)$/i.test(normalized)) return '';
+  if (!/[0-9a-zа-яёіїєґ]/i.test(text)) return '';
   return text;
+}
+
+function cleanLinkedinText_(value) {
+  return cleanImportedText_(value);
 }
 
 function locationText_(location) {
@@ -1251,36 +1263,32 @@ function locationText_(location) {
   );
 }
 
-function parseDjinni_(url, rawText) {
-  const text = String(rawText || '');
-  const lines = text
-    .split(String.fromCharCode(13))
-    .join('')
-    .split(String.fromCharCode(10))
-    .map(function (line) {
-      return line.trim();
-    })
-    .filter(Boolean);
-  const title = firstNonMetaLine_(lines) || titleFromUrl_(url) || 'Djinni opportunity';
-  const companyName = extractLabeledValue_(lines, ['Company', 'Компания', 'Компанія']);
-  const recruiterName = extractLabeledValue_(lines, ['Recruiter', 'HR', 'Рекрутер']);
-  return {
-    title: title,
-    companyName: companyName,
-    role: title,
-    recruiterName: recruiterName,
-    sourceType: 'djinni',
-    sourceUrl: url || '',
-    sourceRawText: rawText || '',
-    hiringStage: 'application',
-    workState: 'action_required',
-    salary: extractSalary_(lines),
-    nextActionType: 'follow_up',
-    nextActionNote: 'Разобрать Djinni источник и написать/ответить',
-  };
+function isDjinniBoilerplateLine_(value) {
+  const line = cleanImportedText_(value);
+  if (!line) return true;
+  if (/^(?:apply|apply now|откликнуться|откликнуться сейчас|відгукнутися|відгукнутися зараз)[.!]?$/i.test(line)) return true;
+  if (/^(?:published|posted|опубликовано|опубліковано)\b.{0,45}$/i.test(line)) return true;
+  if (/^\d[\d\s,.]*\s*(?:views?|просмотров|переглядів)$/i.test(line)) return true;
+  if (/^(?:log in|login|sign in|register|войти|увійти|регистрация|реєстрація|jobs|vacancies|вакансии|вакансії)$/i.test(line)) return true;
+  if (/^(?:share|save|поделиться|сохранить|поширити|зберегти)$/i.test(line)) return true;
+  if (/^(?:remote|office|hybrid|удал[её]нно|офис|гібрид|віддалено|офіс)$/i.test(line)) return true;
+  return false;
 }
 
-function extractLabeledValue_(lines, labels) {
+function normalizeDjinniLines_(rawText) {
+  const sourceLines = String(rawText || '').replace(/\r/g, '').split('\n');
+  const result = [];
+  sourceLines.forEach(function (sourceLine) {
+    const line = cleanImportedText_(sourceLine);
+    if (!line || isDjinniBoilerplateLine_(line)) return;
+    const previous = result.length ? result[result.length - 1] : '';
+    if (previous && previous.toLowerCase() === line.toLowerCase()) return;
+    result.push(line);
+  });
+  return result;
+}
+
+function extractDjinniLabeledValue_(lines, labels) {
   const normalizedLabels = labels.map(function (label) {
     return String(label).toLowerCase();
   });
@@ -1290,10 +1298,10 @@ function extractLabeledValue_(lines, labels) {
     if (separator < 0) continue;
     const label = line.slice(0, separator).trim().toLowerCase();
     if (normalizedLabels.indexOf(label) >= 0) {
-      return line.slice(separator + 1).trim();
+      return {value: cleanImportedText_(line.slice(separator + 1)), index: i};
     }
   }
-  return '';
+  return {value: '', index: -1};
 }
 
 function firstSeparatorIndex_(line) {
@@ -1304,14 +1312,153 @@ function firstSeparatorIndex_(line) {
   return Math.min.apply(null, candidates);
 }
 
-function extractSalary_(lines) {
+function extractDjinniSalary_(lines, consumed) {
   for (let i = 0; i < lines.length; i++) {
+    if (consumed[i]) continue;
     const line = String(lines[i] || '').trim();
-    if (line.indexOf('$') >= 0 || line.indexOf('€') >= 0 || line.toLowerCase().indexOf('usd') >= 0) {
-      return line.slice(0, 140);
+    if (/[$€]|\b(?:usd|eur|uah)\b|\bгрн\b|\d\s*[–—-]\s*\d.{0,12}\b(?:usd|eur|uah|грн)\b/i.test(line)) {
+      consumed[i] = true;
+      return cleanImportedText_(line.slice(0, 140));
     }
   }
   return '';
+}
+
+function isUsefulDjinniTitleLine_(line) {
+  const text = cleanImportedText_(line);
+  if (text.length < 5 || text.length > 140) return false;
+  if (/https?:\/\//i.test(text)) return false;
+  if (/[$€]|\b(?:usd|eur|uah|грн)\b/i.test(text)) return false;
+  const colon = text.indexOf(':');
+  if (colon > 0 && colon < 40) return false;
+  return true;
+}
+
+function titleFromDjinniUrl_(url) {
+  const cleanUrl = String(url || '').split('#')[0].split('?')[0].replace(/\/+$/, '');
+  if (!cleanUrl) return '';
+  let slug = cleanUrl.split('/').pop() || '';
+  try {
+    slug = decodeURIComponent(slug);
+  } catch (error) {
+    slug = String(slug);
+  }
+  slug = slug.replace(/^\d+[\s_-]+/, '').replace(/[_-]+/g, ' ').trim();
+  const cleaned = cleanImportedText_(slug);
+  if (!cleaned || /^\d+$/.test(cleaned)) return '';
+  return cleaned.replace(/\b[a-z][a-z0-9+#.]*\b/gi, function (word) {
+    const lower = word.toLowerCase();
+    return lower.charAt(0).toUpperCase() + lower.slice(1);
+  });
+}
+
+function parseDjinniSource_(url, rawText) {
+  const lines = normalizeDjinniLines_(rawText);
+  const labelGroups = {
+    title: ['Vacancy', 'Position', 'Job', 'Вакансия', 'Позиция', 'Вакансія', 'Посада'],
+    companyName: ['Company', 'Client', 'Компания', 'Клиент', 'Компанія', 'Клієнт'],
+    recruiterName: ['Recruiter', 'HR', 'Рекрутер'],
+    recruiterTitle: ['Recruiter role', 'Recruiter title', 'Должность рекрутера', 'Роль рекрутера', 'Посада рекрутера', 'Позиція рекрутера'],
+    location: ['Location', 'Work location', 'Локация', 'Местоположение', 'Локація', 'Місце роботи'],
+    salary: ['Salary', 'Compensation', 'Зарплата', 'Компенсация', 'Зарплатня', 'Винагорода'],
+  };
+  const extracted = {};
+  const consumed = {};
+  Object.keys(labelGroups).forEach(function (field) {
+    extracted[field] = extractDjinniLabeledValue_(lines, labelGroups[field]);
+    if (extracted[field].index >= 0) consumed[extracted[field].index] = true;
+  });
+
+  let usefulTitle = '';
+  let usefulTitleIndex = -1;
+  if (!extracted.title.value) {
+    for (let i = 0; i < lines.length; i++) {
+      if (!consumed[i] && isUsefulDjinniTitleLine_(lines[i])) {
+        usefulTitle = cleanImportedText_(lines[i]);
+        usefulTitleIndex = i;
+        consumed[i] = true;
+        break;
+      }
+    }
+  }
+
+  const vacancyTitle = extracted.title.value || usefulTitle;
+  const slugTitle = titleFromDjinniUrl_(url);
+  const title = vacancyTitle || slugTitle || 'Djinni opportunity';
+  const companyName = extracted.companyName.value;
+  const recruiterName = extracted.recruiterName.value;
+  const recruiterTitle = extracted.recruiterTitle.value;
+  const location = extracted.location.value;
+  const salary = extracted.salary.value || extractDjinniSalary_(lines, consumed);
+  let context = '';
+  for (let i = 0; i < lines.length; i++) {
+    if (consumed[i] || i === usefulTitleIndex) continue;
+    const candidate = cleanImportedText_(lines[i]);
+    if (candidate.length >= 10 && candidate.length <= 500 && firstSeparatorIndex_(candidate) < 0) {
+      context = candidate;
+      break;
+    }
+  }
+
+  const reliableCount = [companyName, recruiterName, salary, location].filter(Boolean).length;
+  const confidence = vacancyTitle
+    ? reliableCount >= 2 ? 'high' : reliableCount === 1 ? 'medium' : 'low'
+    : 'low';
+  const usedDefaultRole = !cleanImportedText_(vacancyTitle);
+  const fieldWarnings = {};
+  if (!vacancyTitle) {
+    fieldWarnings.title = slugTitle
+      ? 'Название взято из URL — проверь поле вручную.'
+      : 'Название вакансии не определено — заполни поле вручную.';
+  }
+  if (!companyName) fieldWarnings.companyName = 'Компания не определена — проверь поле вручную.';
+  if (usedDefaultRole) fieldWarnings.role = 'Позиция не определена; подставлен рабочий дефолт Senior Frontend Developer.';
+  if (!recruiterName) {
+    fieldWarnings.recruiterName = rawText
+      ? 'Рекрутер не определён — проверь поле вручную.'
+      : 'Рекрутер не определён — это нормально для URL-only импорта.';
+  }
+  if (rawText && recruiterName && !recruiterTitle) fieldWarnings.recruiterTitle = 'Должность рекрутера не определена.';
+  if (rawText && !salary) fieldWarnings.salary = 'Компенсация не найдена в скопированном тексте.';
+  if (rawText && !location) fieldWarnings.location = 'Локация не найдена в скопированном тексте.';
+  const warnings = Object.keys(fieldWarnings).map(function (field) {
+    return fieldWarnings[field];
+  });
+
+  return {
+    processDraft: {
+      title: title,
+      companyName: companyName,
+      role: cleanImportedText_(vacancyTitle) || DEFAULT_TARGET_ROLE,
+      recruiterName: recruiterName,
+      recruiterTitle: recruiterTitle,
+      sourceType: 'djinni',
+      sourceUrl: url || '',
+      sourceRawText: rawText || '',
+      hiringStage: 'application',
+      workState: 'action_required',
+      salary: salary,
+      location: location,
+      nextActionType: 'follow_up',
+      nextActionNote: 'Проверить импорт Djinni и написать или ответить',
+    },
+    confidence: confidence,
+    warnings: warnings,
+    fieldWarnings: fieldWarnings,
+    extractedFields: {
+      title: Boolean(vacancyTitle),
+      companyName: Boolean(companyName),
+      recruiterName: Boolean(recruiterName),
+      recruiterTitle: Boolean(recruiterTitle),
+      salary: Boolean(salary),
+      location: Boolean(location),
+      context: Boolean(context),
+    },
+  };
+}
+
+function parseDjinni_(url, rawText) {
+  return parseDjinniSource_(url, rawText).processDraft;
 }
 
 function parseGenericSource_(sourceType, url, rawText) {

@@ -82,3 +82,10 @@ test('mobile process detail has safe touch targets and a safe-area action bar', 
   assert.match(workspaceSource, /className="process-detail__mobile-actions"/);
   assert.match(workspaceSource, /aria-label="Назад к списку процессов"/);
 });
+
+test('imported drafts expose non-persistent field warnings for review', () => {
+  assert.match(trackerSource, /importMeta:\s*\{/);
+  assert.match(trackerSource, /field-warning/);
+  assert.match(trackerSource, /draft\.importMeta\?\.fieldWarnings/);
+  assert.match(trackerSource, /className="import-confidence"/);
+});
