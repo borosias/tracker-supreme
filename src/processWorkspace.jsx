@@ -1,4 +1,4 @@
-import {useMemo, useState} from 'react';
+import {useLayoutEffect, useMemo, useRef, useState} from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -24,6 +24,8 @@ import {
   isProcessBlocked,
 } from './processBlockers.js';
 import {getProcessSourceAction} from './processSource.js';
+import {getProcessDetailViewportMetrics} from './processWorkspaceLayout.js';
+import {PROCESS_WORKSPACE_QUERY} from './processWorkspaceState.js';
 import './processWorkspace.css';
 
 const IMMEDIATE_ACTIONS = new Set([
@@ -307,6 +309,7 @@ export function ProcessWorkspaceDetail({
 }) {
   const [activeAction, setActiveAction] = useState(initialAction);
   const [historyExpanded, setHistoryExpanded] = useState(false);
+  const detailRef = useRef(null);
   const sourceAction = getProcessSourceAction(process);
   const policy = useMemo(
     () => getProcessActionPolicy(process, today, events[0] || null),
@@ -315,6 +318,50 @@ export function ProcessWorkspaceDetail({
   const visibleEvents = historyExpanded ? events : events.slice(0, 3);
   const detailOverflow = policy.overflow.filter((actionId) => !['edit', 'sync_calendar'].includes(actionId));
   const mobileMenuActions = [...new Set([...(policy.supporting || []), ...detailOverflow])];
+
+  useLayoutEffect(() => {
+    const detail = detailRef.current;
+    if (!detail) return undefined;
+
+    const wideViewport = window.matchMedia(PROCESS_WORKSPACE_QUERY);
+    let animationFrame = null;
+    let disposed = false;
+
+    const updateViewportHeight = () => {
+      animationFrame = null;
+      if (disposed) return;
+      if (!wideViewport.matches) {
+        detail.style.removeProperty('--process-detail-viewport-height');
+        return;
+      }
+
+      const {height} = getProcessDetailViewportMetrics(
+        detail.getBoundingClientRect().top,
+        window.innerHeight,
+      );
+      detail.style.setProperty('--process-detail-viewport-height', `${height}px`);
+    };
+
+    const scheduleViewportHeightUpdate = () => {
+      if (disposed || animationFrame !== null) return;
+      animationFrame = window.requestAnimationFrame(updateViewportHeight);
+    };
+
+    scheduleViewportHeightUpdate();
+    window.addEventListener('resize', scheduleViewportHeightUpdate);
+    window.addEventListener('scroll', scheduleViewportHeightUpdate, {passive: true});
+    wideViewport.addEventListener('change', scheduleViewportHeightUpdate);
+    void document.fonts?.ready.then(scheduleViewportHeightUpdate);
+
+    return () => {
+      disposed = true;
+      window.removeEventListener('resize', scheduleViewportHeightUpdate);
+      window.removeEventListener('scroll', scheduleViewportHeightUpdate);
+      wideViewport.removeEventListener('change', scheduleViewportHeightUpdate);
+      if (animationFrame !== null) window.cancelAnimationFrame(animationFrame);
+      detail.style.removeProperty('--process-detail-viewport-height');
+    };
+  }, []);
 
   const invoke = async (actionId) => {
     const definition = PROCESS_ACTIONS[actionId];
@@ -334,7 +381,7 @@ export function ProcessWorkspaceDetail({
   };
 
   return (
-    <aside className="process-detail" aria-label="Детали hiring process">
+    <aside ref={detailRef} className="process-detail" aria-label="Детали hiring process">
       <header className="process-detail__header">
         <button type="button" className="process-detail__back" onClick={onBack} aria-label="Назад к списку процессов">
           <ArrowLeft size={18}/><span>Назад</span>

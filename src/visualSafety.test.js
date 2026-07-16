@@ -149,7 +149,50 @@ test('adaptive process workspace replaces the overlay drawer', () => {
   assert.doesNotMatch(trackerSource, /drawer-backdrop/);
   assert.match(trackerSource, /className="process-workspace"/);
   assert.match(workspaceCss, /@media\s*\(min-width:\s*1100px\)/);
-  assert.match(workspaceCss, /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(380px,\s*480px\)/);
+  assert.match(workspaceCss, /grid-template-columns:\s*minmax\(0,\s*1fr\)\s+clamp\(420px,\s*36vw,\s*640px\)/);
+});
+
+test('process inspector owns the available viewport without fixed chrome subtraction', () => {
+  assert.doesNotMatch(workspaceCss, /100svh\s*-\s*(?:132px|118px)/);
+
+  const detailScrollRule = workspaceCss.match(/\.process-detail__scroll\s*\{([\s\S]*?)\}/)?.[1] || '';
+  assert.match(detailScrollRule, /flex:\s*1\s+1\s+auto/);
+  assert.match(detailScrollRule, /min-height:\s*0/);
+
+  const wideWorkspaceRule = workspaceCss.match(
+    /@media\s*\(min-width:\s*1100px\)[\s\S]*?\.process-workspace\s*\{([\s\S]*?)\}/,
+  )?.[1] || '';
+  assert.match(wideWorkspaceRule, /align-items:\s*start/);
+  assert.match(wideWorkspaceRule, /gap:\s*1rem/);
+  assert.match(wideWorkspaceRule, /padding-inline:\s*1rem/);
+
+  const wideDetailRule = workspaceCss.match(
+    /@media\s*\(min-width:\s*1100px\)[\s\S]*?\.process-detail\s*\{([\s\S]*?)\}/,
+  )?.[1] || '';
+  assert.match(wideDetailRule, /height:\s*var\(--process-detail-viewport-height\)/);
+  assert.match(wideDetailRule, /position:\s*sticky/);
+  assert.match(wideDetailRule, /top:\s*1rem/);
+
+  assert.match(
+    workspaceCss,
+    /@media\s*\(min-width:\s*1100px\)[\s\S]*?\.process-detail__back\s*\{[\s\S]*?display:\s*none/,
+  );
+  assert.match(workspaceSource, /PROCESS_WORKSPACE_QUERY/);
+  assert.match(workspaceSource, /--process-detail-viewport-height/);
+});
+
+test('process inspector measurement follows viewport lifecycle and cleans up', () => {
+  assert.match(workspaceSource, /useLayoutEffect/);
+  assert.match(workspaceSource, /useRef/);
+  assert.match(workspaceSource, /import\s*\{PROCESS_WORKSPACE_QUERY\}\s*from\s*'\.\/processWorkspaceState\.js'/);
+  assert.match(workspaceSource, /requestAnimationFrame/);
+  assert.match(workspaceSource, /addEventListener\('resize'/);
+  assert.match(workspaceSource, /addEventListener\('scroll'/);
+  assert.match(workspaceSource, /document\.fonts/);
+  assert.match(workspaceSource, /removeEventListener\('resize'/);
+  assert.match(workspaceSource, /removeEventListener\('scroll'/);
+  assert.match(workspaceSource, /cancelAnimationFrame/);
+  assert.match(workspaceSource, /removeProperty\('--process-detail-viewport-height'\)/);
 });
 
 test('mobile process detail has safe touch targets and a safe-area action bar', () => {
