@@ -1,9 +1,96 @@
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --font-display: 'Space Grotesk', system-ui, sans-serif;
+  --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --color-page: #15181e;
+  --color-surface: #1e222b;
+  --color-surface-elevated: #242a34;
+  --color-surface-muted: #1a1e26;
+  --color-surface-deep: #101319;
+  --color-surface-selected: #28313d;
+  --color-text: #edeef0;
+  --color-text-secondary: #aab0bc;
+  --color-text-muted: #8b92a0;
+  --color-text-faint: #666d7a;
+  --color-text-inverted: #16191f;
+  --color-border-subtle: #232833;
+  --color-border: #2b303b;
+  --color-border-strong: #3d424d;
+  --color-focus: #67c4cf;
+  --color-accent: #e8a33d;
+  --color-link: #67c4cf;
+  --color-success: #78c69a;
+  --color-warning: #e8a33d;
+  --color-warning-border: #6e5830;
+  --color-warning-surface: #211e18;
+  --color-danger: #d77a6c;
+  --color-danger-soft: #e6a49b;
+  --color-offer: #78c69a;
+  --color-paused: #c2aa70;
+  --color-declined: #c88ae8;
+  --color-stage-screen: #8298e5;
+  --color-stage-tech: #ad8ce5;
+  --color-stage-client: #e09b75;
+  --color-input-bg: #171b22;
+  --color-success-border: #3d5a4b;
+  --color-control-active-subtle: #d7d9dd;
+  --color-control-active-subtle-text: #272c34;
+  --color-button-bg: #edeef0;
+  --color-button-text: #16191f;
+  --color-overlay: rgb(7 9 12 / 72%);
+  --shadow-elevated: 0 18px 50px rgb(0 0 0 / 32%);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --color-page: #f6f7f9;
+  --color-surface: #ffffff;
+  --color-surface-elevated: #ffffff;
+  --color-surface-muted: #f0f2f5;
+  --color-surface-deep: #e9edf2;
+  --color-surface-selected: #e8f2f4;
+  --color-text: #171a20;
+  --color-text-secondary: #3f4754;
+  --color-text-muted: #667080;
+  --color-text-faint: #7d8694;
+  --color-text-inverted: #ffffff;
+  --color-border-subtle: #e7eaf0;
+  --color-border: #d8dde5;
+  --color-border-strong: #b8c0cc;
+  --color-focus: #176b75;
+  --color-accent: #a85d00;
+  --color-link: #176b75;
+  --color-success: #2f754d;
+  --color-warning: #9a5900;
+  --color-warning-border: #c89a52;
+  --color-warning-surface: #fff8ea;
+  --color-danger: #a13f32;
+  --color-danger-soft: #8f352b;
+  --color-offer: #2f754d;
+  --color-paused: #765d1d;
+  --color-declined: #7d3d9e;
+  --color-stage-screen: #3559a8;
+  --color-stage-tech: #68449e;
+  --color-stage-client: #9b4f29;
+  --color-input-bg: #ffffff;
+  --color-success-border: #77a889;
+  --color-control-active-subtle: #303642;
+  --color-control-active-subtle-text: #ffffff;
+  --color-button-bg: #171a20;
+  --color-button-text: #ffffff;
+  --color-overlay: rgb(25 29 36 / 28%);
+  --shadow-elevated: 0 18px 45px rgb(31 38 49 / 16%);
+}
+
 * {
   box-sizing: border-box;
 }
 
 html {
-  background: #15181e;
+  background: var(--color-page);
   min-height: 100%;
 }
 
@@ -12,7 +99,8 @@ body {
   min-width: 320px;
   min-height: 100vh;
   min-height: 100svh;
-  background: #15181e;
+  background: var(--color-page);
+  color: var(--color-text);
 }
 
 button,
@@ -26,11 +114,32 @@ button {
   cursor: pointer;
 }
 
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
+}
+
 a {
   color: inherit;
+}
+
+:where(button, a, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
 }
 
 #root {
   min-height: 100vh;
   min-height: 100svh;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+    transition-duration: 0.01ms !important;
+  }
 }

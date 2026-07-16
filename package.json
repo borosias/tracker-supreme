@@ -8,7 +8,7 @@
     "dev:host": "vite --host 0.0.0.0",
     "build": "vite build",
     "lint": "eslint .",
-    "test": "node --test apps-script/Code.test.cjs src/funnelModel.test.js src/importDiagnostics.test.js src/optimisticSave.test.js src/processBlockers.test.js src/processDefaults.test.js src/visualSafety.test.js",
+    "test": "node --test apps-script/Code.test.cjs src/funnelModel.test.js src/importDiagnostics.test.js src/optimisticSave.test.js src/processActionPolicy.test.js src/processBlockers.test.js src/processDefaults.test.js src/processSource.test.js src/processWorkspaceState.test.js src/sourceImport.test.js src/theme.test.js src/visualSafety.test.js",
     "preview": "vite preview"
   },
   "dependencies": {

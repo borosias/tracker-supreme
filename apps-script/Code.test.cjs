@@ -831,3 +831,120 @@ test('keeps a successful Apify fetch distinct from an invalid JSON parse', () =>
   ]);
   assert.equal(result.diagnosticSummary.reasonCode, 'APIFY_PARSE_ERROR');
 });
+
+test('cleans masked and placeholder imported values', () => {
+  const {cleanImportedText_} = loadAppsScript();
+  assert.equal(cleanImportedText_('***** *** ********'), '');
+  assert.equal(cleanImportedText_('N/A'), '');
+  assert.equal(cleanImportedText_('---'), '');
+  assert.equal(cleanImportedText_('Senior Frontend Developer'), 'Senior Frontend Developer');
+  assert.equal(cleanImportedText_('$5000–6000'), '$5000–6000');
+});
+
+test('normalizes Djinni text and removes common platform boilerplate', () => {
+  const {normalizeDjinniLines_} = loadAppsScript();
+  const lines = Array.from(normalizeDjinniLines_(`
+    Apply
+    Published 2 days ago
+
+    Senior Frontend Developer
+    Company: Acme Labs
+    125 views
+  `));
+  assert.deepEqual(lines, ['Senior Frontend Developer', 'Company: Acme Labs']);
+});
+
+test('parses multilingual labelled Djinni vacancy fields independently', () => {
+  const {parseDjinniSource_} = loadAppsScript();
+  const fixtures = [
+    {
+      text: `Vacancy: Senior Frontend Developer
+Company: Acme Labs
+Recruiter: Anna Smith
+Recruiter role: Talent Partner
+Location: Remote, EU
+Salary: $5000–6000`,
+      expected: {title: 'Senior Frontend Developer', companyName: 'Acme Labs', recruiterName: 'Anna Smith', recruiterTitle: 'Talent Partner', location: 'Remote, EU', salary: '$5000–6000'},
+    },
+    {
+      text: `Вакансія: Senior Frontend Developer
+Компанія: Acme Labs
+Рекрутер: Анна
+Посада рекрутера: Talent Partner
+Локація: Віддалено, Європа
+Зарплата: 5000–6000 USD`,
+      expected: {title: 'Senior Frontend Developer', companyName: 'Acme Labs', recruiterName: 'Анна', recruiterTitle: 'Talent Partner', location: 'Віддалено, Європа', salary: '5000–6000 USD'},
+    },
+    {
+      text: `Вакансия: Senior Frontend Developer
+Компания: Acme Labs
+Рекрутер: Анна
+Должность рекрутера: Talent Partner
+Локация: Удалённо, Европа
+Зарплата: 5000–6000 USD`,
+      expected: {title: 'Senior Frontend Developer', companyName: 'Acme Labs', recruiterName: 'Анна', recruiterTitle: 'Talent Partner', location: 'Удалённо, Европа', salary: '5000–6000 USD'},
+    },
+  ];
+
+  fixtures.forEach(({text, expected}) => {
+    const result = parseDjinniSource_('https://djinni.co/jobs/123-role/', text);
+    Object.entries(expected).forEach(([key, value]) => assert.equal(result.processDraft[key], value));
+    assert.equal(result.processDraft.role, 'Senior Frontend Developer');
+  });
+});
+
+test('never promotes recruiter role to vacancy role', () => {
+  const {parseDjinniSource_} = loadAppsScript();
+  const result = parseDjinniSource_('', 'Recruiter: Anna\nRecruiter role: Talent Partner');
+  assert.equal(result.processDraft.recruiterTitle, 'Talent Partner');
+  assert.equal(result.processDraft.role, 'Senior Frontend Developer');
+});
+
+test('masked vacancy role falls back to the target role', () => {
+  const {parseDjinniSource_} = loadAppsScript();
+  const result = parseDjinniSource_('', 'Vacancy: ***** *** ********\nCompany: Acme');
+  assert.equal(result.processDraft.role, 'Senior Frontend Developer');
+  assert.notEqual(result.processDraft.title, '***** *** ********');
+});
+
+test('URL-only Djinni import removes numeric job id from the slug title', () => {
+  const {parseDjinniSource_} = loadAppsScript();
+  const result = parseDjinniSource_('https://djinni.co/jobs/123456-senior-frontend-developer/', '');
+  assert.equal(result.processDraft.title, 'Senior Frontend Developer');
+  assert.equal(result.confidence, 'low');
+});
+
+test('assigns deterministic Djinni confidence and field warnings', () => {
+  const {parseDjinniSource_} = loadAppsScript();
+  const high = parseDjinniSource_('', 'Vacancy: Senior Frontend Developer\nCompany: Acme\nRecruiter: Anna');
+  const medium = parseDjinniSource_('', 'Vacancy: Senior Frontend Developer\nCompany: Acme');
+  const low = parseDjinniSource_('https://djinni.co/jobs/123-senior-frontend-developer/', '');
+
+  assert.equal(high.confidence, 'high');
+  assert.equal(medium.confidence, 'medium');
+  assert.equal(low.confidence, 'low');
+  assert.equal(low.fieldWarnings.companyName, 'Компания не определена — проверь поле вручную.');
+  assert.equal(low.fieldWarnings.recruiterName, 'Рекрутер не определён — это нормально для URL-only импорта.');
+});
+
+test('Djinni import returns parser confidence, field warnings, and preserved source', () => {
+  const api = loadAppsScript({
+    Utilities: {getUuid: () => '12345678-1234-1234-1234-123456789012'},
+    console: {log() {}, warn() {}, error() {}},
+  });
+  api.persistDiagnostic_ = () => null;
+  const rawText = 'Vacancy: Senior Frontend Developer\nCompany: Acme';
+  const result = api.importSource_({
+    sourceType: 'djinni',
+    url: 'https://djinni.co/jobs/123-role/',
+    rawText,
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(result.confidence, 'medium');
+  assert.equal(result.processDraft.sourceRawText, rawText);
+  assert.equal(result.fieldWarnings.recruiterName.length > 0, true);
+  assert.equal(result.diagnosticSummary.reasonCode, 'SUCCESS_DJINNI');
+  assert.equal(result.diagnosticSummary.trace.at(-2).details.fields.companyName, true);
+  assert.equal(JSON.stringify(result.diagnosticSummary).includes(rawText), false);
+});
