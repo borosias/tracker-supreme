@@ -313,6 +313,8 @@ export function ProcessWorkspaceDetail({
     [events, process, today],
   );
   const visibleEvents = historyExpanded ? events : events.slice(0, 3);
+  const detailOverflow = policy.overflow.filter((actionId) => !['edit', 'sync_calendar'].includes(actionId));
+  const mobileMenuActions = [...new Set([...(policy.supporting || []), ...detailOverflow])];
 
   const invoke = async (actionId) => {
     const definition = PROCESS_ACTIONS[actionId];
@@ -349,14 +351,16 @@ export function ProcessWorkspaceDetail({
           <SourceLink sourceAction={sourceAction}/>
           <ActionButton actionId={policy.recommended} onInvoke={invoke} primary/>
           {policy.supporting?.slice(0, 2).map((actionId) => <ActionButton key={actionId} actionId={actionId} onInvoke={invoke}/>)}
-          <details className="process-action-menu">
-            <summary aria-label="Ещё действия"><MoreHorizontal size={18}/></summary>
-            <div className="process-action-menu__popover process-action-menu__popover--detail">
-              {policy.overflow.map((actionId) => (
-                <button type="button" key={actionId} onClick={() => invoke(actionId)}>{actionLabel(actionId)}</button>
-              ))}
-            </div>
-          </details>
+          {detailOverflow.length > 0 ? (
+            <details className="process-action-menu">
+              <summary aria-label="Ещё действия"><MoreHorizontal size={18}/></summary>
+              <div className="process-action-menu__popover process-action-menu__popover--detail">
+                {detailOverflow.map((actionId) => (
+                  <button type="button" key={actionId} onClick={() => invoke(actionId)}>{actionLabel(actionId)}</button>
+                ))}
+              </div>
+            </details>
+          ) : null}
         </div>
 
         {activeAction && (
@@ -381,7 +385,7 @@ export function ProcessWorkspaceDetail({
           <DetailFact icon={Briefcase} label="Позиция" value={process.role} wide/>
           <DetailFact icon={Building2} label="Компания" value={process.companyName}/>
           <DetailFact icon={UserRound} label="Рекрутер" value={[process.recruiterName, process.recruiterTitle].filter(Boolean).join(' · ')}/>
-          {process.location && <DetailFact icon={MapPin} label="Локация" value={process.location}/>} 
+          {process.location && <DetailFact icon={MapPin} label="Локация" value={process.location}/>}
           <DetailFact icon={Clock} label="Следующее действие" value={`${fmtDate(process.nextActionDate)} · ${nextActionLabel || 'не задано'}`} wide/>
           <DetailFact icon={AlertTriangle} label="Состояние" value={stateLabels[process.workState] || process.workState}/>
           <DetailFact icon={CalendarDays} label="Calendar" value={process.calendarEventId ? 'Синхронизирован' : 'Не синхронизирован'}/>
@@ -431,7 +435,7 @@ export function ProcessWorkspaceDetail({
         <details className="process-action-menu process-action-menu--mobile">
           <summary aria-label="Ещё действия"><MoreHorizontal size={18}/></summary>
           <div className="process-action-menu__popover process-action-menu__popover--mobile">
-            {[...(policy.supporting || []), ...(policy.overflow || [])].map((actionId) => (
+            {mobileMenuActions.map((actionId) => (
               <button type="button" key={actionId} onClick={() => invoke(actionId)}>{actionLabel(actionId)}</button>
             ))}
             <button type="button" onClick={() => onEdit(process)}><Pencil size={14}/>Редактировать</button>
