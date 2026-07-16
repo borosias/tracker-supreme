@@ -84,9 +84,15 @@ function closeMenuAndInvoke(event, callback) {
 
 function placeActionMenu(event) {
   const menu = event.currentTarget;
-  if (!menu.open || menu.classList.contains('process-action-menu--mobile')) return;
+  if (!menu.open) return;
   const bounds = menu.getBoundingClientRect();
-  const {placement, maxHeight} = getActionMenuPlacement(bounds.top, bounds.bottom, window.innerHeight);
+  const forcePlacement = menu.classList.contains('process-action-menu--mobile') ? 'top' : undefined;
+  const {placement, maxHeight} = getActionMenuPlacement(
+    bounds.top,
+    bounds.bottom,
+    window.innerHeight,
+    {forcePlacement},
+  );
   menu.dataset.placement = placement;
   menu.style.setProperty('--process-action-menu-max-height', `${maxHeight}px`);
 }
@@ -508,7 +514,7 @@ export function ProcessWorkspaceDetail({
       <div className="process-detail__mobile-actions">
         {sourceAction ? <SourceLink sourceAction={sourceAction} compact/> : <span/>}
         <ActionButton actionId={policy.recommended} onInvoke={invoke} primary/>
-        <details className="process-action-menu process-action-menu--mobile">
+        <details className="process-action-menu process-action-menu--mobile" onToggle={placeActionMenu}>
           <summary aria-label="Ещё действия"><MoreHorizontal size={18}/></summary>
           <div className="process-action-menu__popover process-action-menu__popover--mobile">
             {mobileMenuActions.map((actionId) => (

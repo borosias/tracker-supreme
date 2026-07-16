@@ -12,14 +12,21 @@ export const getProcessDetailViewportMetrics = (viewportTop, viewportHeight, gut
   return {top, height};
 };
 
-export const getActionMenuPlacement = (triggerTop, triggerBottom, viewportHeight) => {
+export const getActionMenuPlacement = (
+  triggerTop,
+  triggerBottom,
+  viewportHeight,
+  {forcePlacement} = {},
+) => {
   const safeTop = finiteNonNegative(triggerTop);
   const safeBottom = Math.max(safeTop, finiteNonNegative(triggerBottom));
   const safeViewportHeight = finiteNonNegative(viewportHeight);
   const reservedSpace = ACTION_MENU_VIEWPORT_GUTTER + ACTION_MENU_GAP;
   const availableAbove = Math.max(0, safeTop - reservedSpace);
   const availableBelow = Math.max(0, safeViewportHeight - safeBottom - reservedSpace);
-  const placement = availableBelow >= availableAbove ? 'bottom' : 'top';
+  const placement = ['top', 'bottom'].includes(forcePlacement)
+    ? forcePlacement
+    : availableBelow >= availableAbove ? 'bottom' : 'top';
   const availableHeight = placement === 'bottom' ? availableBelow : availableAbove;
 
   return {

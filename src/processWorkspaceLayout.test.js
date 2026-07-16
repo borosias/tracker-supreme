@@ -56,3 +56,10 @@ test('action menu placement remains finite for malformed viewport metrics', () =
   assert.ok(Number.isFinite(result.maxHeight));
   assert.ok(result.maxHeight >= 0);
 });
+
+test('keeps a fixed mobile action menu above while constraining it to the upper viewport', () => {
+  assert.deepEqual(
+    getActionMenuPlacement(200, 244, 700, {forcePlacement: 'top'}),
+    {placement: 'top', maxHeight: 182},
+  );
+});

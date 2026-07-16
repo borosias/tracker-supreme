@@ -269,6 +269,14 @@ test('inspector keeps one primary Edit control and closes overflow menus before 
   assert.match(popoverRule, /--process-action-menu-max-height/);
   assert.match(workspaceCss, /\.process-action-menu\[data-placement="top"\][\s\S]*?bottom:\s*calc\(100% \+ 0\.35rem\)/);
   assert.match(workspaceCss, /\.process-action-menu__popover--mobile\s*\{[\s\S]*?bottom:\s*calc\(100% \+ 0\.35rem\)[\s\S]*?top:\s*auto/);
+  assert.match(
+    workspaceSource,
+    /<details className="process-action-menu process-action-menu--mobile" onToggle=\{placeActionMenu\}>/,
+  );
+  assert.match(
+    workspaceSource,
+    /const forcePlacement = menu\.classList\.contains\('process-action-menu--mobile'\) \? 'top' : undefined/,
+  );
 });
 
 test('process inspector owns the available viewport without fixed chrome subtraction', () => {
